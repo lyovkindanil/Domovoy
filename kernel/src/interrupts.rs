@@ -18,6 +18,7 @@ pub const VECTOR_BREAKPOINT: u64 = 3;
 pub const VECTOR_PAGE_FAULT: u64 = 14;
 pub const VECTOR_TIMER: u64 = 32;
 const VECTOR_SPURIOUS: u64 = 39;
+const VECTOR_APIC_SPURIOUS: u64 = 255;
 /// Не настоящий вектор: так заглушка `syscall` помечает свой кадр.
 pub const VECTOR_SYSCALL: u64 = 0x80;
 
@@ -228,13 +229,53 @@ pub unsafe fn init() {
     init_syscall();
 }
 
-/// Настроить контроллер прерываний (PIC) и таймер (PIT) на `TIMER_HZ` тиков в секунду.
-unsafe fn init_timer() {
-    // Таймер локального APIC, оставшийся от прошивки, выключаем: тики идут от PIT.
-    ((0xFEE0_0000u64 + 0x320) as *mut u32).write_volatile(1 << 16);
+/// Регистры локального контроллера прерываний (APIC) процессора.
+const APIC_EOI: u64 = 0xB0;
+const APIC_SPURIOUS: u64 = 0xF0;
+const APIC_TIMER: u64 = 0x320;
+const APIC_TIMER_INITIAL: u64 = 0x380;
+const APIC_TIMER_CURRENT: u64 = 0x390;
+const APIC_TIMER_DIVIDE: u64 = 0x3E0;
+const APIC_TIMER_MASKED: u32 = 1 << 16;
+const APIC_TIMER_PERIODIC: u32 = 1 << 17;
 
-    // Аппаратные прерывания по умолчанию занимают векторы исключений процессора,
-    // поэтому переносим их на 32..47.
+/// Адрес регистров APIC и измеренная частота его таймера.
+static mut APIC_BASE: u64 = 0;
+static mut APIC_TIMER_HZ: u64 = 0;
+
+fn apic_write(register: u64, value: u32) {
+    unsafe { ((*(&raw const APIC_BASE) + register) as *mut u32).write_volatile(value) }
+}
+
+fn apic_read(register: u64) -> u32 {
+    unsafe { ((*(&raw const APIC_BASE) + register) as *const u32).read_volatile() }
+}
+
+/// Измеренная частота таймера APIC, в мегагерцах.
+pub fn timer_clock_mhz() -> u64 {
+    unsafe { *(&raw const APIC_TIMER_HZ) / 1_000_000 }
+}
+
+/// Настроить системный таймер на `TIMER_HZ` тиков в секунду.
+///
+/// Тики даёт таймер локального APIC: он есть у каждого процессора, и на нём
+/// же будет работать планировщик на нескольких процессорах. Его частота
+/// заранее неизвестна, поэтому один раз измеряем её по старому таймеру PIT,
+/// частота которого задана стандартом. Старый контроллер прерываний (PIC)
+/// после этого не используется.
+unsafe fn init_timer() {
+    const APIC_BASE_MSR: u32 = 0x1B;
+    const APIC_ENABLED: u64 = 1 << 11;
+    const X2APIC_MODE: u64 = 1 << 10;
+    let base = arch::read_msr(APIC_BASE_MSR);
+    if base & X2APIC_MODE != 0 {
+        return; // регистры доступны иначе; частота останется нулевой, загрузка остановится
+    }
+    arch::write_msr(APIC_BASE_MSR, base | APIC_ENABLED);
+    *(&raw mut APIC_BASE) = base & 0x000F_FFFF_FFFF_F000;
+
+    // Линии PIC по умолчанию занимают векторы исключений процессора: переносим
+    // их на 32..47 и закрываем все, чтобы случайный сигнал не выглядел ошибкой.
     outb(0x20, 0x11);
     outb(0xA0, 0x11);
     outb(0x21, 32);
@@ -243,14 +284,36 @@ unsafe fn init_timer() {
     outb(0xA1, 2);
     outb(0x21, 1);
     outb(0xA1, 1);
-    // Разрешаем только линию таймера.
-    outb(0x21, 0xFE);
+    outb(0x21, 0xFF);
     outb(0xA1, 0xFF);
 
-    let divisor = 1_193_182u32 / TIMER_HZ;
-    outb(0x43, 0x36);
-    outb(0x40, divisor as u8);
-    outb(0x40, (divisor >> 8) as u8);
+    apic_write(APIC_SPURIOUS, 0x100 | VECTOR_APIC_SPURIOUS as u32); // включаем APIC
+    apic_write(APIC_TIMER, APIC_TIMER_MASKED);
+    apic_write(APIC_TIMER_DIVIDE, 0x3); // делитель 16
+
+    // Второй канал PIT отсчитывает 10 мс, а мы смотрим, сколько за это время
+    // насчитал таймер APIC.
+    const PIT_HZ: u32 = 1_193_182;
+    const SAMPLE_HZ: u32 = 100;
+    let pit_count = PIT_HZ / SAMPLE_HZ;
+    outb(0x61, (arch::inb(0x61) & 0xFC) | 1); // счёт разрешён, динамик выключен
+    outb(0x43, 0xB0); // канал 2, однократный отсчёт
+    outb(0x42, pit_count as u8);
+    outb(0x42, (pit_count >> 8) as u8);
+    apic_write(APIC_TIMER_INITIAL, u32::MAX);
+    while arch::inb(0x61) & 0x20 == 0 {
+        core::hint::spin_loop();
+    }
+    let counted = u32::MAX - apic_read(APIC_TIMER_CURRENT);
+    apic_write(APIC_TIMER_INITIAL, 0);
+    if counted == 0 {
+        return;
+    }
+    *(&raw mut APIC_TIMER_HZ) = counted as u64 * 16 * SAMPLE_HZ as u64;
+
+    let period = (counted as u64 * SAMPLE_HZ as u64 / TIMER_HZ as u64) as u32;
+    apic_write(APIC_TIMER, VECTOR_TIMER as u32 | APIC_TIMER_PERIODIC);
+    apic_write(APIC_TIMER_INITIAL, period.max(1));
 }
 
 fn exception_name(vector: u64) -> &'static str {
@@ -273,11 +336,11 @@ extern "sysv64" fn domovoy_interrupt_dispatch(frame: *mut TrapFrame) -> *mut Tra
 
     match trap.vector {
         VECTOR_TIMER => {
-            outb(0x20, 0x20); // сообщаем контроллеру, что прерывание обработано
+            apic_write(APIC_EOI, 0); // сообщаем контроллеру, что прерывание обработано
             kernel.on_timer_tick();
         }
         VECTOR_SYSCALL if trap.from_user() => kernel.on_syscall(trap),
-        VECTOR_SPURIOUS => {}
+        VECTOR_SPURIOUS | VECTOR_APIC_SPURIOUS => {}
         VECTOR_BREAKPOINT if !trap.from_user() => kernel.breakpoints += 1,
         vector if vector < 32 && trap.from_user() => {
             // Ошибка в приложении — проблема только этого приложения.

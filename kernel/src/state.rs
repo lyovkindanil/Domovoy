@@ -220,6 +220,12 @@ pub fn kernel() -> &'static mut Kernel {
     unsafe { (*(&raw mut KERNEL)).as_mut().expect("kernel state is not initialised") }
 }
 
+/// Завершили ли задачи работу. Флаг меняет обработчик прерывания, пока
+/// загрузочный поток спит, поэтому читаем его в обход оптимизатора.
+pub fn settled() -> bool {
+    unsafe { core::ptr::read_volatile(&raw const kernel().settled) }
+}
+
 impl Kernel {
     pub fn save_current_frame(&mut self, frame: *mut TrapFrame) {
         self.tasks[self.current].frame = frame;

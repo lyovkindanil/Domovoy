@@ -163,10 +163,16 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
         interrupts::init();
         core::arch::asm!("int3"); // проверяем, что исключения доходят до обработчика
     }
-    if kernel().breakpoints != 1 {
+    if kernel().breakpoints != 1 || interrupts::timer_clock_mhz() == 0 {
         fail();
     }
-    let _ = writeln!(kernel().log, "[ok] interrupts: own GDT and IDT, breakpoint handled, timer at {} Hz", interrupts::TIMER_HZ);
+    let _ = writeln!(kernel().log, "[ok] interrupts: own GDT and IDT, breakpoint handled");
+    let _ = writeln!(
+        kernel().log,
+        "[ok] timer: local APIC, clock measured at {} MHz, ticking at {} Hz",
+        interrupts::timer_clock_mhz(),
+        interrupts::TIMER_HZ
+    );
 
     if !heap_self_test() {
         fail();
@@ -182,7 +188,7 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
 
     // Загрузочный поток становится задачей простоя: спит, пока не придёт прерывание.
     arch::enable_interrupts();
-    while !kernel().settled {
+    while !state::settled() {
         arch::wait_for_interrupt();
     }
     arch::disable_interrupts();
