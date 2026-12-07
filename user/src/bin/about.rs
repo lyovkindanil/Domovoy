@@ -16,9 +16,9 @@ use domovoy_user::*;
 /// Право открывать окна, выданное оболочкой.
 const WINDOWS: u64 = 0;
 
-const BACKGROUND: u32 = 0x151A24;
-const TEXT: u32 = 0xE6E8EC;
-const MUTED: u32 = 0x8A93A3;
+const BACKGROUND: u32 = 0x1A1F29;
+const TEXT: u32 = 0xECEEF2;
+const MUTED: u32 = 0xA3ABB8;
 const ACCENT: u32 = 0xF2A65A;
 
 #[no_mangle]
@@ -34,7 +34,7 @@ pub fn main() -> u64 {
     HEADING.draw(surface, 24 + (44 - HEADING.width("D")) / 2, 26, 0x1A1206, "D");
     HEADING.draw(surface, 84, 18, TEXT, "Domovoy");
     UI.draw(surface, 85, 52, MUTED, "Version 0.3 · phase 3: graphics");
-    surface.fill(24, 84, width - 48, 1, 0x343D4D);
+    surface.fill(24, 84, width - 48, 1, 0x2C3442);
     UI.draw(surface, 24, 98, MUTED, "This window is drawn by a separate program");
     UI.draw(surface, 24, 118, MUTED, "that asked the screen service for it.");
     say!("window opened");

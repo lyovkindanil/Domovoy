@@ -149,6 +149,13 @@ pub fn main() -> u64 {
     let mut line = [0u8; 96];
     let mut length = 0;
     while let Some(key) = receive(KEYS) {
+        if key & screen::LAUNCH != 0 {
+            // Программу выбрали в меню «Пуск»: запускаем её с правом на окна.
+            if let Some(name) = screen::PROGRAMS.get((key & 0xFF) as usize) {
+                shell.run(name, WINDOWS);
+            }
+            continue;
+        }
         match key as u8 {
             b'\n' => {
                 let text = core::str::from_utf8(&line[..length]).unwrap_or("").trim();

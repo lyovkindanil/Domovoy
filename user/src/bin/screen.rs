@@ -10,7 +10,8 @@
 #![no_main]
 
 use domovoy_user::draw::{corner, Rect, Surface};
-use domovoy_user::text::{MONO, UI, UI_BOLD};
+use domovoy_user::draw::mix;
+use domovoy_user::text::{HEADING, MONO, UI, UI_BOLD};
 use domovoy_user::*;
 
 const SCREEN: u64 = 0;
@@ -19,34 +20,47 @@ const INBOX: u64 = 1;
 const KEYS: u64 = 2;
 
 // Цвета из прототипа оболочки: тёмная тема с янтарным акцентом.
-const DESKTOP_TOP: u32 = 0x161B26;
-const DESKTOP_BOTTOM: u32 = 0x0B0E14;
-const PANEL: u32 = 0x1B212C;
-const WINDOW: u32 = 0x0D1017;
-const TITLE: u32 = 0x232A37;
-const TITLE_ACTIVE: u32 = 0x2A3242;
-const EDGE: u32 = 0x465064;
-const BORDER: u32 = 0x343D4D;
-const SHADOW: u32 = 0x07090D;
-const TEXT: u32 = 0xE6E8EC;
-const MUTED: u32 = 0x8A93A3;
+const DESKTOP: u32 = 0x0F1218;
+const PANEL: u32 = 0x1C212B;
+const WINDOW: u32 = 0x171B24;
+const TITLE: u32 = 0x1A1F29;
+const PILL: u32 = 0x232A37;
+const TILE: u32 = 0x2A3241;
+const EDGE: u32 = 0x343D4D;
+const BORDER: u32 = 0x2C3442;
+const SHADOW: u32 = 0x000000;
+const TEXT: u32 = 0xECEEF2;
+const MUTED: u32 = 0xA3ABB8;
+const ICON: u32 = 0xB4BCC9;
 const ACCENT: u32 = 0xF2A65A;
+const INK: u32 = 0x1A1206;
 const GOOD: u32 = 0x6CCB8B;
 
 /// Клетка терминала: шрифт с символами одной ширины.
 const CELL_WIDTH: i32 = 9;
 const CELL_HEIGHT: i32 = 19;
-const PANEL_HEIGHT: i32 = 52;
-const TITLE_HEIGHT: i32 = 38;
+/// Полоса внизу экрана, занятая панелью задач вместе с отступами.
+const PANEL_HEIGHT: i32 = 84;
+const TITLE_HEIGHT: i32 = 48;
 /// Радиус скругления углов окна.
-const RADIUS: i32 = 10;
+const RADIUS: i32 = 16;
 const COLUMNS: usize = 128;
 const ROWS: usize = 64;
 const WINDOWS: usize = 8;
 const TERMINAL: usize = 0;
 /// Кнопки окон на панели задач: где начинаются и какой у них шаг.
-const TASKS_LEFT: i32 = 160;
-const TASK_STEP: i32 = 144;
+const TASKS_LEFT: i32 = 86;
+const TASK_STEP: i32 = 140;
+/// Размер кнопок панели задач и радиус их углов.
+const BUTTON: i32 = 46;
+const BUTTON_RADIUS: i32 = 13;
+
+/// Программы в меню «Пуск»: название, откуда она, и её имя на диске (у
+/// встроенного терминала его нет).
+const APPS: [(&str, &str, Option<u64>); 2] = [("Terminal", "Built in", None), ("About", "On disk", Some(0))];
+const MENU_WIDTH: i32 = 520;
+const MENU_HEIGHT: i32 = 249;
+const MENU_CELL: i32 = 114;
 
 /// Указатель мыши: X — контур, точка — заливка.
 const POINTER: [&[u8; 12]; 17] = [
@@ -148,6 +162,41 @@ fn columns(surface: &Surface) -> usize {
     ((surface.width as i32 - 32) / CELL_WIDTH).clamp(4, COLUMNS as i32) as usize
 }
 
+/// Обои из прототипа: тёмный фон и круги, расходящиеся от янтарного солнца.
+fn draw_wallpaper(surface: &Surface) {
+    let (width, height) = (surface.width as i64, surface.height as i64);
+    let (center_x, center_y) = (width * 1040 / 1440, height * 330 / 900);
+    let rings = [(520, 0x141924), (360, 0x19202D), (210, 0x1F2837), (84, mix(0x1F2837, ACCENT, 230))];
+    for y in 0..height {
+        for x in 0..width {
+            let distance = (x - center_x) * (x - center_x) + (y - center_y) * (y - center_y);
+            let mut color = DESKTOP;
+            for (radius, ring) in rings {
+                let radius = radius * width / 1440;
+                // Насколько точка внутри круга: у края цвет смешивается, чтобы край был гладким.
+                let alpha = (128 - (distance - radius * radius) * 255 / (2 * radius)).clamp(0, 255) as u32;
+                match alpha {
+                    0 => break,
+                    255 => color = ring,
+                    _ => color = mix(color, ring, alpha),
+                }
+            }
+            unsafe { surface.pixels.add((y * width + x) as usize).write(color) };
+        }
+    }
+}
+
+/// Целая часть квадратного корня.
+fn root(number: i32) -> i32 {
+    let mut guess = number.max(1);
+    let mut next = (guess + 1) / 2;
+    while next < guess {
+        guess = next;
+        next = (guess + number / guess) / 2;
+    }
+    if number <= 0 { 0 } else { guess }
+}
+
 /// Завести поверхность в новой памяти.
 fn surface_create(width: usize, height: usize) -> Option<Surface> {
     let memory = memory_create(((width * height * 4 + 4095) / 4096) as u64)?;
@@ -155,8 +204,8 @@ fn surface_create(width: usize, height: usize) -> Option<Surface> {
 }
 
 /// Тень окна: на сколько точек она выходит за окно и насколько смещена вниз.
-const SHADOW_REACH: i32 = 18;
-const SHADOW_DROP: i32 = 6;
+const SHADOW_REACH: i32 = 32;
+const SHADOW_DROP: i32 = 12;
 
 struct Window {
     title: [u8; screen::TITLE_LENGTH],
@@ -207,6 +256,10 @@ struct Desktop {
     /// Здесь рабочий стол собирается, прежде чем попасть на экран: так на
     /// экране не видно, как окна рисуются одно поверх другого.
     back: Surface,
+    /// Обои: рисуются один раз при запуске.
+    wallpaper: Surface,
+    /// Открыто ли меню «Пуск».
+    menu_open: bool,
     windows: [Option<Window>; WINDOWS],
     /// Показанные окна от нижнего к верхнему. Верхнее окно — активное.
     order: [usize; WINDOWS],
@@ -241,8 +294,25 @@ impl Desktop {
         self.order[..self.shown].contains(&index)
     }
 
+    /// Панель задач: плавает над нижним краем экрана.
     fn panel(&self) -> Rect {
-        Rect::new(0, self.height() - PANEL_HEIGHT, self.width(), PANEL_HEIGHT)
+        Rect::new(12, self.height() - 72, self.width() - 24, 60)
+    }
+
+    fn menu(&self) -> Rect {
+        Rect::new(12, self.height() - PANEL_HEIGHT - MENU_HEIGHT, MENU_WIDTH, MENU_HEIGHT)
+    }
+
+    /// Место программы в меню «Пуск».
+    fn menu_cell(&self, index: usize) -> Rect {
+        let menu = self.menu();
+        Rect::new(menu.x + 20 + index as i32 * (MENU_CELL + 8), menu.y + 50, MENU_CELL, 112)
+    }
+
+    fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+        let menu = self.menu();
+        self.compose(Rect::new(menu.x - 40, menu.y - 40, menu.width + 80, menu.height + 80).union(self.panel()));
     }
 
     /// Собрать заново участок рабочего стола и показать его на экране.
@@ -252,81 +322,119 @@ impl Desktop {
         if area.is_empty() {
             return;
         }
-        let (width, height) = (self.width(), self.height());
-        // Фон плавно темнеет книзу.
-        for row in area.y..area.y + area.height {
-            let band = (row * 32 / height) as u32;
-            let mix = |shift: u32| {
-                let (from, to) = (DESKTOP_TOP >> shift & 0xFF, DESKTOP_BOTTOM >> shift & 0xFF);
-                (from * (31 - band) + to * band) / 31
-            };
-            self.back.fill(area.x, row, area.width, 1, mix(16) << 16 | mix(8) << 8 | mix(0));
-        }
+        self.back.blit(0, 0, &self.wallpaper);
 
         for &index in &self.order[..self.shown] {
             let window = self.window(index);
             let Some(surface) = &window.surface else { continue };
             let active = index == self.active();
             let frame = window.frame();
-            // Мягкая тень: несколько полупрозрачных рамок, каждая шире предыдущей.
-            for layer in 1..=6 {
-                let reach = layer * SHADOW_REACH / 6;
-                let (left, right) = (frame.x - reach, frame.x + frame.width);
-                let (top, bottom) = (frame.y - reach + SHADOW_DROP, frame.y + frame.height);
-                let alpha = if active { 16 } else { 9 };
-                self.back.blend_fill(left, top, frame.width + 2 * reach, frame.y - top, SHADOW, alpha);
-                self.back.blend_fill(left, bottom, frame.width + 2 * reach, reach + SHADOW_DROP, SHADOW, alpha);
-                self.back.blend_fill(left, frame.y.max(top), reach, bottom - frame.y.max(top), SHADOW, alpha);
-                self.back.blend_fill(right, frame.y.max(top), reach, bottom - frame.y.max(top), SHADOW, alpha);
-            }
-            let edge = if active { EDGE } else { BORDER };
-            self.back.round_fill(frame.x - 1, frame.y - 1, frame.width + 2, frame.height + 2, RADIUS + 1, corner::ALL, edge);
-            let title = if active { TITLE_ACTIVE } else { TITLE };
-            self.back.round_fill(frame.x, frame.y, frame.width, TITLE_HEIGHT, RADIUS, corner::TOP, title);
-            let ink = if active { TEXT } else { MUTED };
-            UI_BOLD.draw_bytes(&self.back, frame.x + 16, frame.y + 10, ink, window.title());
+            self.shadow(frame, if active { 150 } else { 90 });
+            self.back.round_fill(frame.x - 1, frame.y - 1, frame.width + 2, frame.height + 2, RADIUS + 1, corner::ALL, if active { EDGE } else { BORDER });
+            self.back.round_fill(frame.x, frame.y, frame.width, TITLE_HEIGHT, RADIUS, corner::TOP, TITLE);
+            self.back.fill(frame.x, frame.y + TITLE_HEIGHT - 1, frame.width, 1, BORDER);
+            UI_BOLD.draw_bytes(&self.back, frame.x + 18, frame.y + 15, if active { TEXT } else { MUTED }, window.title());
             // Кнопки окна, как в Windows: свернуть, развернуть, закрыть.
             let (right, middle) = (frame.x + frame.width, frame.y + TITLE_HEIGHT / 2);
-            self.back.fill(right - 99, middle, 10, 1, MUTED);
-            self.back.fill(right - 63, middle - 5, 10, 10, MUTED);
-            self.back.fill(right - 62, middle - 4, 8, 8, title);
-            for step in 0..10 {
-                for (x, y) in [(right - 27 + step, middle - 5 + step), (right - 18 - step, middle - 5 + step)] {
-                    self.back.blend(x, y, ink, 255);
-                    self.back.blend(x + 1, y, ink, 90);
-                    self.back.blend(x - 1, y, ink, 90);
+            self.back.blend_fill(right - 124, middle, 12, 1, ICON, 255);
+            self.back.blend_fill(right - 124, middle + 1, 12, 1, ICON, 90);
+            self.back.round_fill(right - 80, middle - 6, 12, 12, 3, corner::ALL, ICON);
+            self.back.round_fill(right - 79, middle - 5, 10, 10, 2, corner::ALL, TITLE);
+            for step in 0..11 {
+                for (x, y) in [(right - 35 + step, middle - 5 + step), (right - 25 - step, middle - 5 + step)] {
+                    self.back.blend(x, y, ICON, 255);
+                    self.back.blend(x + 1, y, ICON, 90);
+                    self.back.blend(x - 1, y, ICON, 90);
                 }
             }
             self.back.blit_rounded(frame.x, frame.y + TITLE_HEIGHT, surface, RADIUS, corner::BOTTOM);
         }
 
-        // Панель задач внизу, поверх окон: кнопка системы, открытые окна, часы.
-        let panel = height - PANEL_HEIGHT;
-        self.back.fill(0, panel, width, PANEL_HEIGHT, PANEL);
-        self.back.fill(0, panel, width, 1, BORDER);
-        self.back.round_fill(16, panel + 9, 128, 34, 9, corner::ALL, ACCENT);
-        let label = "Domovoy";
-        UI_BOLD.draw(&self.back, 16 + (128 - UI_BOLD.width(label)) / 2, panel + 17, 0x1A1206, label);
+        if self.menu_open {
+            self.draw_menu();
+        }
+        self.draw_panel();
+        self.present(area);
+    }
+
+    /// Мягкая тень вокруг прямоугольника: чем дальше от него, тем слабее.
+    /// `strength` — плотность тени у самого края (0–255).
+    fn shadow(&self, frame: Rect, strength: i32) {
+        let reach = SHADOW_REACH;
+        let around = Rect::new(frame.x - reach, frame.y - reach + SHADOW_DROP, frame.width + 2 * reach, frame.height + 2 * reach)
+            .intersect(self.back.clip);
+        // Тень отбрасывает прямоугольник чуть меньше окна, сдвинутый вниз.
+        let (left, right) = (frame.x + RADIUS, frame.x + frame.width - RADIUS);
+        let (top, bottom) = (frame.y + RADIUS + SHADOW_DROP, frame.y + frame.height - RADIUS + SHADOW_DROP);
+        let range = reach + RADIUS;
+        for y in around.y..around.y + around.height.max(0) {
+            let away_y = (top - y).max(y - bottom).max(0);
+            for x in around.x..around.x + around.width.max(0) {
+                if frame.contains(x, y) {
+                    continue;
+                }
+                let away_x = (left - x).max(x - right).max(0);
+                let distance = root(away_x * away_x + away_y * away_y);
+                if distance < range {
+                    let fade = range - distance;
+                    self.back.blend(x, y, SHADOW, (strength * fade * fade / (range * range)) as u32);
+                }
+            }
+        }
+    }
+
+    /// Панель задач поверх окон: кнопка «Пуск», открытые окна, часы.
+    fn draw_panel(&self) {
+        let bar = self.panel();
+        self.back.round_fill(bar.x - 1, bar.y - 1, bar.width + 2, bar.height + 2, 19, corner::ALL, EDGE);
+        self.back.round_fill(bar.x, bar.y, bar.width, bar.height, 18, corner::ALL, PANEL);
+        let top = bar.y + 7;
+        self.back.round_fill(bar.x + 7, top, BUTTON, BUTTON, BUTTON_RADIUS, corner::ALL, ACCENT);
+        HEADING.draw(&self.back, bar.x + 7 + (BUTTON - HEADING.width("D")) / 2, top + 5, INK, "D");
+        self.back.fill(bar.x + 63, bar.y + 16, 1, 28, EDGE);
         let mut left = TASKS_LEFT;
         for index in (0..WINDOWS).filter(|&index| self.is_shown(index)) {
             let active = index == self.active();
             if active {
-                self.back.round_fill(left, panel + 9, TASK_STEP - 12, 34, 9, corner::ALL, TITLE_ACTIVE);
-                self.back.round_fill(left + (TASK_STEP - 12) / 2 - 12, panel + 46, 24, 3, 1, corner::ALL, ACCENT);
+                self.back.round_fill(left, top, TASK_STEP - 8, BUTTON, BUTTON_RADIUS, corner::ALL, PILL);
             }
             let title = self.window(index).title();
-            UI.draw_bytes(&self.back, left + 16, panel + 17, if active { TEXT } else { MUTED }, &title[..title.len().min(12)]);
+            UI.draw_bytes(&self.back, left + 14, top + 12, if active { TEXT } else { MUTED }, &title[..title.len().min(12)]);
+            self.back.round_fill(left + (TASK_STEP - 8) / 2 - 6, top + 39, 12, 3, 1, corner::ALL, if active { ACCENT } else { EDGE });
             left += TASK_STEP;
         }
         let seconds = time() / 100;
         let mut clock = Line::new();
         let _ = core::fmt::write(
             &mut clock,
-            format_args!("up {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60),
+            format_args!("Up {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60),
         );
-        UI.draw(&self.back, width - 16 - UI.width(clock.as_str()), panel + 17, MUTED, clock.as_str());
+        let width = UI.width(clock.as_str()) + 28;
+        let tray = bar.x + bar.width - 7 - width;
+        self.back.round_fill(tray, top, width, BUTTON, BUTTON_RADIUS, corner::ALL, PILL);
+        UI.draw(&self.back, tray + 14, top + 12, TEXT, clock.as_str());
+    }
 
-        self.present(area);
+    /// Меню «Пуск»: закреплённые программы и пользователь.
+    fn draw_menu(&self) {
+        let menu = self.menu();
+        self.shadow(menu, 150);
+        self.back.round_fill(menu.x - 1, menu.y - 1, menu.width + 2, menu.height + 2, 21, corner::ALL, EDGE);
+        self.back.round_fill(menu.x, menu.y, menu.width, menu.height, 20, corner::ALL, PANEL);
+        UI.draw(&self.back, menu.x + 20, menu.y + 20, MUTED, "Pinned");
+        for (index, (name, origin, _)) in APPS.iter().enumerate() {
+            let cell = self.menu_cell(index);
+            let tile = cell.x + (cell.width - 48) / 2;
+            self.back.round_fill(tile, cell.y + 12, 48, 48, 14, corner::ALL, TILE);
+            let letter = &name[..1];
+            HEADING.draw(&self.back, tile + (48 - HEADING.width(letter)) / 2, cell.y + 18, TEXT, letter);
+            UI.draw(&self.back, cell.x + (cell.width - UI.width(name)) / 2, cell.y + 66, TEXT, name);
+            UI.draw(&self.back, cell.x + (cell.width - UI.width(origin)) / 2, cell.y + 86, MUTED, origin);
+        }
+        let line = menu.y + 178;
+        self.back.fill(menu.x + 20, line, menu.width - 40, 1, EDGE);
+        self.back.round_fill(menu.x + 20, line + 15, 36, 36, 18, corner::ALL, ACCENT);
+        UI_BOLD.draw(&self.back, menu.x + 68, line + 24, TEXT, "User");
     }
 
     /// Показать на экране содержимое окна или его части (место задано
@@ -521,7 +629,30 @@ impl Desktop {
 
     /// Нажата левая кнопка мыши.
     fn on_press(&mut self, x: i32, y: i32) {
-        if self.panel().contains(x, y) {
+        let bar = self.panel();
+        let on_start = Rect::new(bar.x + 7, bar.y + 7, BUTTON, BUTTON).contains(x, y);
+        if self.menu_open {
+            // Любой щелчок закрывает меню; щелчок по программе её запускает.
+            let chosen = (0..APPS.len()).find(|&index| self.menu_cell(index).contains(x, y));
+            let inside = self.menu().contains(x, y);
+            self.toggle_menu();
+            match chosen.map(|index| APPS[index]) {
+                Some((name, _, Some(program))) => {
+                    say!("start menu: opening {}", name);
+                    post(KEYS, screen::LAUNCH | program);
+                }
+                Some((_, _, None)) => self.raise(TERMINAL),
+                None => {}
+            }
+            if inside || on_start {
+                return;
+            }
+        } else if on_start {
+            self.toggle_menu();
+            say!("start menu opened");
+            return;
+        }
+        if bar.contains(x, y) {
             // Кнопки окон на панели задач идут в порядке номеров окон.
             let task = (x - TASKS_LEFT) / TASK_STEP;
             let shown = (0..WINDOWS).filter(|&index| self.is_shown(index)).nth(task.max(0) as usize);
@@ -540,7 +671,7 @@ impl Desktop {
             if index != TERMINAL {
                 post(window.events, screen::event::CLICK | ((y - frame.y - TITLE_HEIGHT) as u64) << 16 | (x - frame.x) as u64);
             }
-        } else if x >= frame.x + frame.width - 40 {
+        } else if x >= frame.x + frame.width - 52 {
             // Кнопка закрытия. Терминал — часть самой службы, он не закрывается.
             if index != TERMINAL {
                 self.remove(index, "closed");
@@ -559,16 +690,18 @@ pub fn main() -> u64 {
     }
     let (width, height) = (screen.width, screen.height);
     let terminal_width = (width - 80).min(34 + COLUMNS * CELL_WIDTH as usize);
-    let terminal_height = height - PANEL_HEIGHT as usize - 64 - TITLE_HEIGHT as usize;
-    let (Some(back), Some(terminal)) = (surface_create(width, height), surface_create(terminal_width, terminal_height))
-    else {
-        return 1;
-    };
+    let terminal_height = height - PANEL_HEIGHT as usize - 44 - TITLE_HEIGHT as usize;
+    let surfaces =
+        (surface_create(width, height), surface_create(width, height), surface_create(terminal_width, terminal_height));
+    let (Some(back), Some(wallpaper), Some(terminal)) = surfaces else { return 1 };
+    draw_wallpaper(&wallpaper);
     let mut title = [0; screen::TITLE_LENGTH];
     title[..8].copy_from_slice(b"Terminal");
     let mut desktop = Desktop {
         screen,
         back,
+        wallpaper,
+        menu_open: false,
         windows: [const { None }; WINDOWS],
         order: [TERMINAL; WINDOWS],
         shown: 1,
@@ -578,7 +711,7 @@ pub fn main() -> u64 {
         opened: 0,
     };
     desktop.windows[TERMINAL] =
-        Some(Window { title, title_length: 8, x: 40, y: 32, surface: Some(terminal), events: NONE, memory: NONE, badge: 0 });
+        Some(Window { title, title_length: 8, x: 40, y: 28, surface: Some(terminal), events: NONE, memory: NONE, badge: 0 });
     // Поверхность терминала живёт всё время работы службы.
     let terminal = {
         let surface = desktop.window(TERMINAL).surface.as_ref().unwrap_or_else(|| exit(2));
@@ -609,7 +742,7 @@ pub fn main() -> u64 {
                 desktop.sweep();
                 // Часы на панели задач.
                 let panel = desktop.panel();
-                desktop.compose(Rect::new(panel.width - 180, panel.y, 180, panel.height));
+                desktop.compose(Rect::new(panel.x + panel.width - 200, panel.y, 200, panel.height));
                 timer(INBOX, 100);
             }
             continue;

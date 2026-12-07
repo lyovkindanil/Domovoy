@@ -73,20 +73,27 @@ if wait_for "domovoy: boot ok" 240; then
     # закрывают кнопкой в углу.
     monitor "mouse_move -100 0" "mouse_move -100 0" "mouse_move -100 0" "mouse_button 1" "mouse_button 0"
     wait_for "active window: Terminal" 20 || true
-    monitor "mouse_move 0 94" "mouse_move 0 94" "mouse_move 0 94" "mouse_move 0 94" "mouse_button 1" "mouse_button 0"
+    monitor "mouse_move -50 90" "mouse_move 0 90" "mouse_move 0 90" "mouse_move 0 90" "mouse_button 1" "mouse_button 0"
     wait_for "active window: About" 20 || true
-    monitor "mouse_move 92 -110" "mouse_move 92 -110" "mouse_move 92 -110" "mouse_move 92 -110" \
-        "mouse_move 92 -110" "mouse_move 92 -110" "mouse_button 1" "mouse_move -60 60" "mouse_move -60 60" "mouse_button 0"
+    monitor "mouse_move 102 -107" "mouse_move 102 -107" "mouse_move 102 -107" "mouse_move 102 -107" \
+        "mouse_move 102 -107" "mouse_move 102 -107" "mouse_button 1" "mouse_move -60 60" "mouse_move -60 60" "mouse_button 0"
     wait_for "window About placed" 20 || true
-    monitor "mouse_move 100 0" "mouse_move 100 0" "mouse_move 100 0" "mouse_button 1" "mouse_button 0"
+    monitor "mouse_move 100 0" "mouse_move 100 0" "mouse_move 90 0" "mouse_button 1" "mouse_button 0"
     wait_for "task 'about' exited" 20 || true
     # Окно закрыто: клавиши снова идут оболочке.
     type_line "help"
     wait_for "\[shell\] commands: help" 20 || true
-    # Программа завершается, не закрыв окно: служба экрана убирает его сама.
-    type_line "open about"
-    wait_for "\[about\] window opened" 40 || true
-    sleep 1
+    # Меню «Пуск»: кнопка на панели задач открывает его, щелчок по программе
+    # запускает её. Программа затем завершается, не закрыв окно, и служба
+    # экрана убирает окно сама.
+    monitor "mouse_move -101 52" "mouse_move -101 52" "mouse_move -101 52" "mouse_move -101 52" "mouse_move -101 52" \
+        "mouse_move -101 52" "mouse_move -101 52" "mouse_move -101 52" "mouse_move -101 52" "mouse_move -101 52" \
+        "mouse_button 1" "mouse_button 0"
+    wait_for "start menu opened" 20 || true
+    monitor "mouse_move 74 -94" "mouse_move 74 -94" "mouse_button 1" "mouse_button 0"
+    wait_for "start menu: opening About" 20 || true
+    wait_for "window About opened.*window About opened" 1 || true
+    sleep 3
     monitor "sendkey q"
     wait_for "its program is gone" 20 || true
 fi
@@ -117,6 +124,8 @@ expected=(
     "\[about\] window closed, exiting"
     "task 'about' exited with code 0"
     "\[shell\] commands: help, ls"
+    "\[screen\] start menu opened"
+    "\[screen\] start menu: opening About"
     "\[about\] quitting and leaving the window behind"
     "\[screen\] window About removed, its program is gone"
     "\[pci\] port outside the granted range: denied"
