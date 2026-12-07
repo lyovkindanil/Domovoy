@@ -10,6 +10,7 @@ use crate::paging::{self, USER_BASE};
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PF_EXECUTE: u32 = 1;
 const PF_WRITE: u32 = 2;
 const ET_DYN: u16 = 3;
 const DT_RELA: u64 = 7;
@@ -71,7 +72,7 @@ pub unsafe fn load(address_space: u64, image: &[u8]) -> Option<u64> {
                 let data = image.get(file_offset..file_offset.checked_add(file_size)?)?;
                 let mut page = address & !(FRAME_SIZE - 1);
                 while page < end {
-                    paging::ensure_user_page(address_space, USER_BASE + page, flags & PF_WRITE != 0)?;
+                    paging::ensure_user_page(address_space, USER_BASE + page, flags & PF_WRITE != 0, flags & PF_EXECUTE != 0)?;
                     page += FRAME_SIZE;
                 }
                 paging::copy_to_user(address_space, USER_BASE + address, data)?;

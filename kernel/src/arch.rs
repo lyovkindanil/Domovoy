@@ -93,3 +93,21 @@ pub fn read_msr(register: u32) -> u64 {
     unsafe { asm!("rdmsr", in("ecx") register, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags)) };
     (high as u64) << 32 | low as u64
 }
+
+/// Включить защиту памяти процессора: запрет исполнения страниц с пометкой
+/// «не исполнять» (EFER.NXE) и запрет ядру писать в страницы только для
+/// чтения (CR0.WP).
+///
+/// # Safety
+/// Вызывать до загрузки таблиц страниц, в которых есть пометка «не исполнять».
+pub unsafe fn enable_memory_protection() {
+    const EFER: u32 = 0xC000_0080;
+    write_msr(EFER, read_msr(EFER) | 1 << 11);
+    core::arch::asm!(
+        "mov {tmp}, cr0",
+        "or {tmp}, 0x10000",
+        "mov cr0, {tmp}",
+        tmp = out(reg) _,
+        options(nomem, nostack)
+    );
+}

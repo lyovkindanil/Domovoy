@@ -29,7 +29,8 @@ pub fn main() -> u64 {
     }
     let started = spawn(program::PING, [ping[0].unwrap(), ping[1].unwrap(), ping[2].unwrap()]).is_some()
         && spawn(program::PONG, [pong[0].unwrap(), pong[1].unwrap(), NONE]).is_some()
-        && spawn(program::ROGUE, [NONE, NONE, NONE]).is_some();
+        && spawn(program::ROGUE, [NONE, NONE, NONE]).is_some()
+        && spawn(program::INJECTOR, [NONE, NONE, NONE]).is_some();
     if !started {
         return 1;
     }

@@ -282,7 +282,13 @@ extern "sysv64" fn domovoy_interrupt_dispatch(frame: *mut TrapFrame) -> *mut Tra
         vector if vector < 32 && trap.from_user() => {
             // Ошибка в приложении — проблема только этого приложения.
             let address = if vector == VECTOR_PAGE_FAULT { arch::read_cr2() } else { trap.rip };
-            kernel.kill_current(exception_name(vector), address);
+            // Бит 4 кода ошибки: процессор отказался исполнять данные как код.
+            let reason = if vector == VECTOR_PAGE_FAULT && trap.error_code & 0x10 != 0 {
+                "tried to run data as code"
+            } else {
+                exception_name(vector)
+            };
+            kernel.kill_current(reason, address);
         }
         vector if vector < 32 => {
             // Ошибка в самом ядре: продолжать нельзя.

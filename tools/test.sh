@@ -25,6 +25,8 @@ expected=(
     "\[rogue\] send without a right: denied"
     "\[advisor\] oversized hint was rejected"
     "task 'init' exited with code 0"
+    "memory protection: kernel has"
+    "task 'injector' killed: tried to run data as code"
     "task 'rogue' killed: page fault at 0x100000"
     "task 'ping' exited with code 0"
     "domovoy: boot ok"

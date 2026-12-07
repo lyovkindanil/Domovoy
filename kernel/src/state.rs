@@ -65,8 +65,14 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 5] =
-    [program!("init"), program!("advisor"), program!("ping"), program!("pong"), program!("rogue")];
+static PROGRAMS: [(&str, &[u8]); 6] = [
+    program!("init"),
+    program!("advisor"),
+    program!("ping"),
+    program!("pong"),
+    program!("rogue"),
+    program!("injector"),
+];
 pub const PROGRAM_INIT: usize = 0;
 
 /// На что указывает право.
@@ -241,7 +247,7 @@ impl Kernel {
             let address_space = paging::new_user_space(self.kernel_address_space)?;
             let entry = loader::load(address_space, image)?;
             for page in 0..USER_STACK_PAGES {
-                paging::ensure_user_page(address_space, USER_STACK_ADDRESS + page * FRAME_SIZE, true)?;
+                paging::ensure_user_page(address_space, USER_STACK_ADDRESS + page * FRAME_SIZE, true, false)?;
             }
 
             // У каждой задачи свой стек ядра: на нём лежит её кадр прерывания.

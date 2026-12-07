@@ -26,6 +26,7 @@ pub mod program {
     pub const PING: u64 = 2;
     pub const PONG: u64 = 3;
     pub const ROGUE: u64 = 4;
+    pub const INJECTOR: u64 = 5;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.

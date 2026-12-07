@@ -30,6 +30,11 @@ use memory::FrameAllocator;
 use serial::Serial;
 use state::kernel;
 
+extern "C" {
+    /// Начало образа ядра в памяти; символ создаёт компоновщик.
+    static __ImageBase: u8;
+}
+
 #[global_allocator]
 static HEAP: heap::KernelHeap = heap::KernelHeap;
 
@@ -141,8 +146,18 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
 
     let physical_limit = boot_info.memory_map.physical_limit().max(framebuffer_end);
     let Some((pml4, gibibytes)) = (unsafe { paging::build_kernel_space(physical_limit) }) else { fail() };
+    let image_base = &raw const __ImageBase as u64;
+    let Some(protection) = (unsafe { paging::protect_kernel_image(pml4, image_base) }) else { fail() };
+    unsafe { arch::enable_memory_protection() };
     kernel().adopt_address_space(pml4);
     let _ = writeln!(kernel().log, "[ok] paging: own page tables, {} GiB mapped for the kernel only", gibibytes);
+    let _ = writeln!(
+        kernel().log,
+        "[ok] memory protection: kernel has {} code pages (no write), {} read-only, {} data (no execute)",
+        protection.code_pages,
+        protection.read_only_pages,
+        protection.data_pages
+    );
 
     unsafe {
         interrupts::init();
@@ -217,7 +232,7 @@ fn report() {
         kernel.messages_delivered == 7 && kernel.clean_exits == 3 && kernel.failed_exits == 0,
         kernel.rights_denied == 2,
         kernel.endpoints_closed == 3 && kernel.revoked_uses > 0,
-        kernel.tasks_killed == 1,
+        kernel.tasks_killed == 2,
         kernel.preemptions > 0,
         kernel.hints_accepted == 4 && kernel.hints_rejected == 1 && kernel.events_dropped > 0,
     ];
@@ -238,7 +253,7 @@ fn report() {
         kernel.endpoints_closed,
         kernel.revoked_uses
     );
-    let _ = writeln!(log, "[{}] isolation: {} faulting task killed, kernel unaffected", mark(checks[3]), kernel.tasks_killed);
+    let _ = writeln!(log, "[{}] isolation: {} faulting tasks killed, kernel unaffected", mark(checks[3]), kernel.tasks_killed);
     let _ = writeln!(
         log,
         "[{}] scheduler: {} timer ticks, {} forced task switches",
