@@ -10,6 +10,7 @@
 
 use domovoy_user::draw::{corner, Rect, Surface};
 use domovoy_user::draw::mix;
+use domovoy_user::icon::{Icon, LARGE, SMALL};
 use domovoy_user::text::{HEADING, UI, UI_BOLD};
 use domovoy_user::*;
 
@@ -346,16 +347,11 @@ impl Desktop {
             UI_BOLD.draw_bytes(&self.back, frame.x + 18, frame.y + 15, if active { TEXT } else { MUTED }, window.title());
             // Кнопки окна, как в Windows: свернуть, развернуть, закрыть.
             let (right, middle) = (frame.x + frame.width, frame.y + TITLE_HEIGHT / 2);
-            self.back.blend_fill(right - 124, middle, 12, 1, ICON, 255);
-            self.back.blend_fill(right - 124, middle + 1, 12, 1, ICON, 90);
-            self.back.round_fill(right - 80, middle - 6, 12, 12, 3, corner::ALL, ICON);
-            self.back.round_fill(right - 79, middle - 5, 10, 10, 2, corner::ALL, TITLE);
-            for step in (0..11).filter(|_| !window.system) {
-                for (x, y) in [(right - 35 + step, middle - 5 + step), (right - 25 - step, middle - 5 + step)] {
-                    self.back.blend(x, y, ICON, 255);
-                    self.back.blend(x + 1, y, ICON, 90);
-                    self.back.blend(x - 1, y, ICON, 90);
-                }
+            let size = if window.restore.is_some() { Icon::Restore } else { Icon::Maximize };
+            SMALL.draw(&self.back, right - 126, middle - 8, ICON, Icon::Minimize);
+            SMALL.draw(&self.back, right - 82, middle - 8, ICON, size);
+            if !window.system {
+                SMALL.draw(&self.back, right - 38, middle - 8, ICON, Icon::Close);
             }
             self.back.blit_rounded(frame.x, frame.y + TITLE_HEIGHT, surface, RADIUS, corner::BOTTOM);
         }
@@ -409,7 +405,9 @@ impl Desktop {
                 self.back.round_fill(left, top, TASK_STEP - 8, BUTTON, BUTTON_RADIUS, corner::ALL, PILL);
             }
             let title = self.window(index).title();
-            UI.draw_bytes(&self.back, left + 14, top + 12, if active { TEXT } else { MUTED }, &title[..title.len().min(12)]);
+            let ink = if active { TEXT } else { MUTED };
+            SMALL.draw(&self.back, left + 12, top + 13, ink, Icon::of(title));
+            UI.draw_bytes(&self.back, left + 36, top + 12, ink, &title[..title.len().min(11)]);
             self.back.round_fill(left + (TASK_STEP - 8) / 2 - 6, top + 39, 12, 3, 1, corner::ALL, if active { ACCENT } else { EDGE });
             left += TASK_STEP;
         }
@@ -448,24 +446,20 @@ impl Desktop {
             let cell = self.menu_cell(index);
             let tile = cell.x + (cell.width - 48) / 2;
             self.back.round_fill(tile, cell.y + 12, 48, 48, 14, corner::ALL, TILE);
-            let letter = &name[..1];
-            HEADING.draw(&self.back, tile + (48 - HEADING.width(letter)) / 2, cell.y + 18, TEXT, letter);
+            LARGE.draw_centered(&self.back, tile, cell.y + 12, 48, TEXT, Icon::of(name.as_bytes()));
             UI.draw(&self.back, cell.x + (cell.width - UI.width(name)) / 2, cell.y + 66, TEXT, name);
             UI.draw(&self.back, cell.x + (cell.width - UI.width(origin)) / 2, cell.y + 86, MUTED, origin);
         }
         let line = menu.y + 178;
         self.back.fill(menu.x + 20, line, menu.width - 40, 1, EDGE);
         self.back.round_fill(menu.x + 20, line + 15, 36, 36, 18, corner::ALL, ACCENT);
+        SMALL.draw_centered(&self.back, menu.x + 20, line + 15, 36, INK, Icon::User);
         UI_BOLD.draw(&self.back, menu.x + 68, line + 24, TEXT, "User");
         // Кнопка выключения: первый щелчок спрашивает, второй выключает.
         let button = self.power_button();
         let (ground, ink) = if self.power_armed { (ACCENT, INK) } else { (TILE, TEXT) };
         self.back.round_fill(button.x, button.y, button.width, button.height, 12, corner::ALL, ground);
-        let (x, y) = (button.x + 13, button.y + 14);
-        self.back.round_fill(x, y, 18, 18, 9, corner::ALL, ink);
-        self.back.round_fill(x + 2, y + 2, 14, 14, 7, corner::ALL, ground);
-        self.back.fill(x + 5, y - 1, 8, 7, ground);
-        self.back.fill(x + 8, y - 3, 2, 10, ink);
+        LARGE.draw_centered(&self.back, button.x, button.y, button.width, ink, Icon::Power);
         if self.power_armed {
             let question = "Click again to power off";
             UI.draw(&self.back, button.x - 12 - UI.width(question), line + 24, TEXT, question);
