@@ -8,8 +8,11 @@
 use domovoy_user::*;
 
 const PORTS: u64 = 0;
-const ADDRESS: u64 = 0xCF8;
-const DATA: u64 = 0xCFC;
+/// Канал, по которому служба сообщает init о найденных устройствах.
+const REPORT: u64 = 1;
+// Номера портов отсчитываются от начала выданного диапазона (0xCF8).
+const ADDRESS: u64 = 0;
+const DATA: u64 = 4;
 
 /// Прочитать 32 бита из области настройки устройства.
 fn read(bus: u64, device: u64, function: u64, offset: u64) -> u64 {
@@ -34,8 +37,8 @@ fn class_name(class: u64) -> &'static str {
 
 #[no_mangle]
 pub fn main() -> u64 {
-    // Порт клавиатуры в выданный диапазон не входит: ядро должно отказать.
-    if port_read(PORTS, 0x60, 1).is_some() {
+    // Служба пробует выйти за выданные ей восемь портов: ядро должно отказать.
+    if port_read(PORTS, 8, 1).is_some() {
         return 1;
     }
     say!("port outside the granted range: denied");
@@ -62,11 +65,23 @@ pub fn main() -> u64 {
                     id >> 16 & 0xFFFF,
                     class_name(class)
                 );
+                // Первая область устройства: если это порты, сообщаем их начало.
+                let area = read(bus, device, function, 0x10);
+                let ports = if area & 1 == 1 { area & 0xFFFC } else { 0 };
+                if id & 0xFFFF == 0x1AF4 {
+                    // Устройствам virtio разрешаем порты и самостоятельный обмен с памятью.
+                    let command = read(bus, device, function, 0x04) & 0xFFFF;
+                    port_write(PORTS, DATA, 2, command | 0x5);
+                }
+                if !send(REPORT, (id & 0xFFFF_FFFF) | ports << 32) {
+                    return 1;
+                }
                 found += 1;
             }
         }
     }
     say!("{} devices found", found);
+    send(REPORT, 0);
     if found > 0 {
         0
     } else {

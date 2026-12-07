@@ -25,6 +25,17 @@ find_ovmf() {
     return 1
 }
 
+# Образ диска для виртуальной машины. Создаётся один раз и переживает
+# перезапуски: в первом секторе метка, во втором ядро ведёт счётчик загрузок.
+make_disk() {
+    DISK="$BUILD/disk.img"
+    if [ ! -f "$DISK" ]; then
+        mkdir -p "$BUILD"
+        truncate -s 16M "$DISK"
+        printf 'DOMOVOY DISK' | dd of="$DISK" conv=notrunc status=none
+    fi
+}
+
 # build_kernel [дополнительные аргументы cargo]
 build_kernel() {
     (cd "$ROOT/kernel" && cargo build --release "$@")
@@ -32,12 +43,15 @@ build_kernel() {
     # Прошивка UEFI ищет загрузчик по этому стандартному пути.
     cp "$ROOT/kernel/target/x86_64-unknown-uefi/release/domovoy-kernel.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
     find_ovmf
+    make_disk
     cp "$OVMF_VARS" "$BUILD/ovmf-vars.fd"
     QEMU_ARGS=(
         -machine q35 -m 512M -smp "${DOMOVOY_CPUS:-2}"
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
         -drive "if=pflash,format=raw,file=$BUILD/ovmf-vars.fd"
         -drive "format=raw,file=fat:rw:$ESP"
+        -drive "if=none,id=disk0,format=raw,file=$DISK"
+        -device virtio-blk-pci,drive=disk0,disable-legacy=off
         -net none
     )
 }

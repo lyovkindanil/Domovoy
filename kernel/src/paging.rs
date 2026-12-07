@@ -317,6 +317,20 @@ pub unsafe fn ensure_user_page(pml4: u64, virtual_address: u64, writable: bool, 
     Some(*entry & ADDRESS_MASK)
 }
 
+/// Отобразить в приложение заданный кадр физической памяти: для записи,
+/// без права исполнения. Занятую страницу не трогает.
+///
+/// # Safety
+/// `pml4` создан `new_user_space`; кадр принадлежит этому приложению.
+pub unsafe fn map_user_frame(pml4: u64, virtual_address: u64, frame: u64) -> Option<()> {
+    let entry = user_entry(pml4, virtual_address, true)?;
+    if *entry & PRESENT != 0 {
+        return None;
+    }
+    *entry = frame | PRESENT | WRITABLE | USER | NO_EXECUTE;
+    Some(())
+}
+
 /// Кадр, в который отображена страница приложения, если она отображена.
 ///
 /// # Safety

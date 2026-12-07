@@ -29,6 +29,7 @@ pub mod program {
     pub const INJECTOR: u64 = 5;
     pub const PCI: u64 = 6;
     pub const KEYBOARD: u64 = 7;
+    pub const DISK: u64 = 8;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -55,6 +56,11 @@ const SYS_DEVICE_INTERRUPT: u64 = 11;
 const SYS_PORT_READ: u64 = 12;
 const SYS_PORT_WRITE: u64 = 13;
 const SYS_INTERRUPT_WAIT: u64 = 14;
+const SYS_DEVICE_MEMORY: u64 = 15;
+const SYS_MEMORY_ALLOCATE: u64 = 16;
+
+/// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
+pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
 
 /// Системный вызов: номер в RAX, аргументы в RDI, RSI, RDX, R10.
 /// Возвращает (RAX, RDX): код результата и значение.
@@ -147,7 +153,8 @@ pub fn device_interrupt(devices: u64, line: u64) -> Option<u64> {
     value(syscall(SYS_DEVICE_INTERRUPT, devices, line, 0, 0))
 }
 
-/// Прочитать порт ввода-вывода шириной 1, 2 или 4 байта.
+/// Прочитать порт ввода-вывода шириной 1, 2 или 4 байта. Номер порта
+/// отсчитывается от начала выданного диапазона.
 pub fn port_read(ports: u64, port: u64, width: u64) -> Option<u64> {
     value(syscall(SYS_PORT_READ, ports, port, width, 0))
 }
@@ -160,6 +167,17 @@ pub fn port_write(ports: u64, port: u64, width: u64, data: u64) -> bool {
 /// Дождаться прерывания от устройства. Возвращает, сколько их накопилось.
 pub fn interrupt_wait(interrupt: u64) -> Option<u64> {
     value(syscall(SYS_INTERRUPT_WAIT, interrupt, 0, 0, 0))
+}
+
+/// Выделить из права на все устройства право получать память для обмена с устройством.
+pub fn device_memory(devices: u64) -> Option<u64> {
+    value(syscall(SYS_DEVICE_MEMORY, devices, 0, 0, 0))
+}
+
+/// Получить `pages` страниц памяти подряд, заполненных нулями. Возвращает их
+/// физический адрес; программе они видны по `DEVICE_MEMORY_BASE + адрес`.
+pub fn memory_allocate(memory: u64, pages: u64) -> Option<u64> {
+    value(syscall(SYS_MEMORY_ALLOCATE, memory, pages, 0, 0))
 }
 
 /// Строка фиксированного размера для форматирования без кучи.

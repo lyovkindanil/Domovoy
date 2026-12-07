@@ -62,6 +62,8 @@ expected=(
     "\[pci\] port outside the granted range: denied"
     "\[pci\] [0-9]* devices found"
     "\[keyboard\] line: domovoy"
+    "\[disk\] sector 0 read, label: DOMOVOY DISK"
+    "\[disk\] boot counter on disk is now [0-9]*, written and read back"
     "upper half: kernel moved to 0xffffffff80000000"
     "memory protection: kernel has"
     "timer: local APIC, clock measured at"

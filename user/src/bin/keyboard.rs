@@ -10,8 +10,9 @@ use domovoy_user::*;
 
 const PORTS: u64 = 0;
 const INTERRUPT: u64 = 1;
-const DATA: u64 = 0x60;
-const CONTROL: u64 = 0x64;
+// Номера портов отсчитываются от начала выданного диапазона (0x60).
+const DATA: u64 = 0;
+const CONTROL: u64 = 4;
 
 const OUTPUT_FULL: u64 = 1;
 const INPUT_FULL: u64 = 2;

@@ -45,11 +45,34 @@ pub fn main() -> u64 {
     else {
         return 1;
     };
+    // Служба pci сообщает о найденных устройствах по этому каналу.
+    let Some(found) = endpoint_create() else { return 1 };
+    let Some(report) = derive(found, rights::SEND) else { return 1 };
     say!("starting drivers: pci and keyboard, each with its own ports only");
-    if spawn(program::PCI, [pci_ports, NONE, NONE]).is_none()
+    if spawn(program::PCI, [pci_ports, report, NONE]).is_none()
         || spawn(program::KEYBOARD, [keyboard_ports, keyboard_line, NONE]).is_none()
     {
         return 1;
+    }
+
+    // Для каждого известного устройства запускаем его драйвер и даём ему
+    // порты именно этого устройства. Ноль означает конец списка.
+    const VIRTIO_DISK: u64 = 0x1001_1AF4;
+    const VIRTIO_PORTS: u64 = 64;
+    while let Some(device) = receive(found) {
+        if device == 0 {
+            break;
+        }
+        let ports_base = device >> 32 & 0xFFFF;
+        if device & 0xFFFF_FFFF == VIRTIO_DISK && ports_base != 0 {
+            let ports = device_ports(DEVICES, ports_base, VIRTIO_PORTS);
+            let memory = device_memory(DEVICES);
+            let (Some(ports), Some(memory)) = (ports, memory) else { return 1 };
+            say!("virtio disk found, starting its driver with ports {:#x}-{:#x}", ports_base, ports_base + VIRTIO_PORTS - 1);
+            if spawn(program::DISK, [ports, memory, NONE]).is_none() {
+                return 1;
+            }
+        }
     }
 
     // Ждём, пока ping закончит, и отзываем все права на каналы разом.

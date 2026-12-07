@@ -44,6 +44,13 @@ const SYSCALL_DEVICE_INTERRUPT: u64 = 11;
 const SYSCALL_PORT_READ: u64 = 12;
 const SYSCALL_PORT_WRITE: u64 = 13;
 const SYSCALL_INTERRUPT_WAIT: u64 = 14;
+const SYSCALL_DEVICE_MEMORY: u64 = 15;
+const SYSCALL_MEMORY_ALLOCATE: u64 = 16;
+
+/// Память для обмена с устройством видна драйверу по адресу
+/// `DEVICE_MEMORY_BASE + физический адрес`.
+const DEVICE_MEMORY_BASE: u64 = USER_BASE + (64 << 30);
+const MAX_DEVICE_MEMORY_PAGES: u64 = 64;
 
 /// Значение «ошибка» в RAX: -1. Оно же — «нет права» в аргументах.
 const DENIED: u64 = u64::MAX;
@@ -71,7 +78,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 8] = [
+static PROGRAMS: [(&str, &[u8]); 9] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -80,6 +87,7 @@ static PROGRAMS: [(&str, &[u8]); 8] = [
     program!("injector"),
     program!("pci"),
     program!("keyboard"),
+    program!("disk"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -97,6 +105,9 @@ enum Object {
     IoPorts { first: u16, last: u16 },
     /// Линия прерывания устройства.
     Interrupt { line: u8 },
+    /// Возможность получать память с известным физическим адресом: в неё
+    /// устройство читает и пишет само, минуя процессор.
+    DeviceMemory,
 }
 
 /// Право: объект и разрешённые действия с ним.
@@ -490,6 +501,8 @@ impl Kernel {
             SYSCALL_DEVICE_INTERRUPT => self.syscall_device_interrupt(trap),
             SYSCALL_PORT_READ | SYSCALL_PORT_WRITE => self.syscall_port(trap),
             SYSCALL_INTERRUPT_WAIT => self.syscall_interrupt_wait(trap),
+            SYSCALL_DEVICE_MEMORY => self.syscall_device_memory(trap),
+            SYSCALL_MEMORY_ALLOCATE => self.syscall_memory_allocate(trap),
             _ => trap.rax = DENIED,
         }
     }
@@ -738,13 +751,16 @@ impl Kernel {
     /// выданный ему диапазон.
     fn syscall_port(&mut self, trap: &mut TrapFrame) {
         let writing = trap.rax == SYSCALL_PORT_WRITE;
-        let (port, width) = (trap.rsi, trap.rdx);
+        // Номер порта отсчитывается от начала выданного диапазона: драйверу
+        // незачем знать, где в машине оказалось его устройство.
+        let (offset, width) = (trap.rsi, trap.rdx);
         let needed = if writing { RIGHT_SEND } else { RIGHT_RECEIVE };
         let Ok(Object::IoPorts { first, last }) = self.right(trap.rdi, needed) else {
             trap.rax = DENIED;
             return;
         };
-        let inside = matches!(width, 1 | 2 | 4) && port >= first as u64 && port + width - 1 <= last as u64;
+        let port = (first as u64).saturating_add(offset);
+        let inside = matches!(width, 1 | 2 | 4) && port.saturating_add(width - 1) <= last as u64;
         if !inside {
             self.rights_denied += 1;
             self.publish(EVENT_ACCESS_DENIED, self.current[self.cpu]);
@@ -758,6 +774,33 @@ impl Kernel {
         } else {
             trap.rdx = arch::port_read(port as u16, width) as u64;
         }
+    }
+
+    /// Выделить из права на все устройства право получать память для обмена
+    /// с устройством.
+    fn syscall_device_memory(&mut self, trap: &mut TrapFrame) {
+        let granted = matches!(self.right(trap.rdi, RIGHT_MANAGE), Ok(Object::Devices));
+        let right = Right { object: Object::DeviceMemory, allowed: RIGHT_SEND | RIGHT_RECEIVE };
+        Self::finish(trap, if granted { self.add_right(right) } else { None });
+    }
+
+    /// Дать драйверу несколько страниц памяти, идущих подряд, и сообщить их
+    /// физический адрес: его драйвер передаёт устройству.
+    fn syscall_memory_allocate(&mut self, trap: &mut TrapFrame) {
+        let pages = trap.rsi;
+        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::DeviceMemory))
+            && (1..=MAX_DEVICE_MEMORY_PAGES).contains(&pages);
+        let space = self.tasks[self.current[self.cpu]].address_space;
+        let physical = if allowed { frames().allocate_contiguous(pages) } else { None };
+        let mapped = physical.and_then(|physical| unsafe {
+            core::ptr::write_bytes(phys_to_virt(physical) as *mut u8, 0, (pages * FRAME_SIZE) as usize);
+            for page in 0..pages {
+                let frame = physical + page * FRAME_SIZE;
+                paging::map_user_frame(space, DEVICE_MEMORY_BASE + frame, frame)?;
+            }
+            Some(physical)
+        });
+        Self::finish(trap, mapped);
     }
 
     /// Дождаться прерывания от устройства. Возвращает, сколько их пришло.
