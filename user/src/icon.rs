@@ -22,6 +22,8 @@ pub enum Icon {
     Close,
     User,
     App,
+    Settings,
+    Plus,
 }
 
 impl Icon {
@@ -30,6 +32,7 @@ impl Icon {
         match name {
             b"Terminal" => Icon::Terminal,
             b"About" => Icon::Info,
+            b"Settings" => Icon::Settings,
             _ => Icon::App,
         }
     }

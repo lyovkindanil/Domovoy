@@ -107,6 +107,20 @@ if wait_for "domovoy: boot ok" 240; then
     # Окно закрыто: клавиши снова идут оболочке.
     type_line "help"
     wait_for "\[shell\] commands: help" 20 || true
+    # Настройки: программа из готовых элементов интерфейса. Часовой пояс
+    # меняется клавишей и кнопкой, вид часов — переключателем; клавиша q
+    # закрывает окно.
+    type_line "open settings"
+    wait_for "\[screen\] window Settings opened" 40 || true
+    monitor "sendkey equal"
+    wait_for "time zone set to UTC+01:00" 20 || true
+    monitor "mouse_move 100 -4" "mouse_button 1" "mouse_button 0"
+    wait_for "time zone set to UTC+02:00" 20 || true
+    monitor "mouse_move -12 68" "mouse_button 1" "mouse_button 0"
+    wait_for "clock shows 12 hours" 20 || true
+    monitor "mouse_move -88 -64" "sendkey q"
+    wait_for "window Settings closed by its program" 20 || true
+    sleep 1
     # Окно закрыто, его программа завершилась: память окна тоже возвращена.
     type_line "mem"
     sleep 1
@@ -166,6 +180,10 @@ expected=(
     "\[screen\] window Terminal resized to 1256x656"
     "\[screen\] window Terminal resized to 1186x624"
     "\[screen\] window Terminal minimized"
+    "\[screen\] time zone set to UTC+01:00"
+    "\[screen\] time zone set to UTC+02:00"
+    "\[screen\] clock shows 12 hours"
+    "\[screen\] window Settings closed by its program"
     "\[screen\] window Terminal restored"
     "\[screen\] window About placed at 7[0-9][0-9], 2[0-9][0-9]"
     "\[screen\] window About closed"

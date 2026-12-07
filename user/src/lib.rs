@@ -16,6 +16,7 @@ pub const NONE: u64 = u64::MAX;
 pub mod draw;
 pub mod icon;
 pub mod text;
+pub mod ui;
 
 pub mod rights {
     pub const SEND: u64 = 1;
@@ -377,18 +378,35 @@ pub mod screen {
     /// От драйвера часов: текущее время, секунды с начала 2000 года в
     /// младших 32 битах.
     pub const TIME: u64 = 1 << 44;
+    /// Программа меняет настройку системы. Отправляется по праву окна. Какая
+    /// настройка — в битах 16–23 (см. `setting`), значение в битах 0–15.
+    pub const SETTING: u64 = 1 << 45;
+    /// Программа сама закрывает своё окно. Отправляется по праву окна.
+    pub const CLOSE: u64 = 1 << 46;
+
+    /// Настройки, которые хранит служба экрана.
+    pub mod setting {
+        /// Часовой пояс: сдвиг от UTC в четвертях часа, считая от `ZONE_MIN`.
+        pub const ZONE: u64 = 1;
+        /// Время показывается в 12-часовом виде (1) или в 24-часовом (0).
+        pub const HALF_DAY: u64 = 2;
+        /// Границы часового пояса в четвертях часа: от UTC-12 до UTC+14.
+        pub const ZONE_MIN: i32 = -48;
+        pub const ZONE_MAX: i32 = 56;
+    }
 
     /// Что служба экрана пишет оболочке вместе с набранными символами:
     /// просьба запустить программу из меню «Пуск». Номер программы в
     /// списке `PROGRAMS` — в младших битах.
     pub const LAUNCH: u64 = 1 << 32;
     /// Программы с диска, которые можно запустить из меню «Пуск».
-    pub const PROGRAMS: [&str; 1] = ["about"];
+    pub const PROGRAMS: [&str; 2] = ["about", "settings"];
 
     /// Что служба экрана пишет в канал программы.
     pub mod event {
         /// Окно заведено; с сообщением приходит право окна. Ширина экрана
-        /// в битах 0–15, высота в битах 16–31.
+        /// в битах 0–15, высота в битах 16–31. Настройки времени: часовой
+        /// пояс (как в `setting::ZONE`) в битах 32–38, 12-часовой вид — бит 39.
         pub const OPENED: u64 = 1 << 40;
         /// Окно завести нельзя: их слишком много.
         pub const REFUSED: u64 = 1 << 41;
@@ -435,6 +453,10 @@ pub mod screen {
         /// Размер экрана: по нему программа может выбрать размер окна.
         pub screen_width: usize,
         pub screen_height: usize,
+        /// Настройки времени на момент открытия окна: часовой пояс в
+        /// четвертях часа от UTC и 12-часовой вид.
+        pub zone: i32,
+        pub half_day: bool,
     }
 
     impl Request {
@@ -447,7 +469,8 @@ pub mod screen {
             let reply = if asked { receive_message(events)? } else { return None };
             let link = reply.right.filter(|_| reply.word & event::OPENED != 0)?;
             let (screen_width, screen_height) = ((reply.word & 0xFFFF) as usize, (reply.word >> 16 & 0xFFFF) as usize);
-            Some(Request { events, link, screen_width, screen_height })
+            let zone = (reply.word >> 32 & 0x7F) as i32 + setting::ZONE_MIN;
+            Some(Request { events, link, screen_width, screen_height, zone, half_day: reply.word >> 39 & 1 != 0 })
         }
 
         /// Задать заголовок и размер окна и показать его.
@@ -470,6 +493,18 @@ pub mod screen {
         /// Сообщить, что содержимое окна изменилось и его пора показать.
         pub fn show(&self) -> bool {
             send(self.link, DAMAGE)
+        }
+
+        /// Сменить настройку системы (см. `setting`).
+        pub fn set(&self, key: u64, value: u64) -> bool {
+            send(self.link, SETTING | key << 16 | value & 0xFFFF)
+        }
+
+        /// Закрыть окно. Память окна возвращается системе.
+        pub fn close(self) {
+            send(self.link, CLOSE);
+            memory_unmap(self.memory);
+            drop_right(self.memory);
         }
 
         /// Сменить размер окна: заводится новая память, старая возвращается

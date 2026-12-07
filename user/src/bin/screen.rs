@@ -53,7 +53,8 @@ const BUTTON_RADIUS: i32 = 13;
 
 /// Программы в меню «Пуск»: название, откуда она, и её номер среди программ
 /// на диске (терминал запущен всегда, его окно просто поднимается наверх).
-const APPS: [(&str, &str, Option<u64>); 2] = [("Terminal", "System", None), ("About", "On disk", Some(0))];
+const APPS: [(&str, &str, Option<u64>); 3] =
+    [("Terminal", "System", None), ("About", "On disk", Some(0)), ("Settings", "On disk", Some(1))];
 const MENU_WIDTH: i32 = 520;
 const MENU_HEIGHT: i32 = 249;
 const MENU_CELL: i32 = 114;
@@ -213,6 +214,9 @@ struct Desktop {
     /// Разница между временем по часам компьютера (секунды с 2000 года) и
     /// временем работы системы; пока драйвер часов молчит, её нет.
     clock_offset: Option<u64>,
+    /// Настройки времени: часовой пояс в четвертях часа от UTC и 12-часовой вид.
+    zone: i32,
+    half_day: bool,
     windows: [Option<Window>; WINDOWS],
     /// Показанные окна от нижнего к верхнему. Верхнее окно — активное.
     order: [usize; WINDOWS],
@@ -418,9 +422,15 @@ impl Desktop {
             Some(offset) => {
                 const MONTHS: [&str; 12] =
                     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-                let now = offset + seconds;
+                let now = (offset + seconds).saturating_add_signed(self.zone as i64 * 900);
                 let (day, month) = date(now / 86400);
-                let _ = core::fmt::write(&mut first, format_args!("{:02}:{:02}", now / 3600 % 24, now / 60 % 60));
+                let (hour, minute) = (now / 3600 % 24, now / 60 % 60);
+                let _ = if self.half_day {
+                    let half = if hour < 12 { "AM" } else { "PM" };
+                    core::fmt::write(&mut first, format_args!("{}:{:02} {}", (hour + 11) % 12 + 1, minute, half))
+                } else {
+                    core::fmt::write(&mut first, format_args!("{:02}:{:02}", hour, minute))
+                };
                 let _ = core::fmt::write(&mut second, format_args!("{} {}", day, MONTHS[month]));
             }
             None => {
@@ -537,7 +547,8 @@ impl Desktop {
         let badge = screen::BADGE_WINDOWS + self.opened;
         let link = derive_badged(INBOX, rights::SEND, badge);
         let free = self.windows.iter().position(|window| window.is_none());
-        let size = (self.screen.height as u64) << 16 | self.screen.width as u64;
+        let time = (self.half_day as u64) << 39 | ((self.zone - screen::setting::ZONE_MIN) as u64) << 32;
+        let size = time | (self.screen.height as u64) << 16 | self.screen.width as u64;
         match (free, link) {
             (Some(index), Some(link)) if post_right(events, screen::event::OPENED | size, link) => {
                 self.opened += 1;
@@ -637,6 +648,25 @@ impl Desktop {
             self.compose(self.back.bounds());
         }
         say!("window {} {}", window.name(), reason);
+    }
+
+    /// Программа меняет настройку системы. Пока это может любая программа с
+    /// окном; отдельное право на настройки появится вместе с их хранением.
+    fn set(&mut self, key: u64, value: u64) {
+        use screen::setting::{HALF_DAY, ZONE, ZONE_MAX, ZONE_MIN};
+        match key {
+            ZONE if value as i32 <= ZONE_MAX - ZONE_MIN => {
+                self.zone = value as i32 + ZONE_MIN;
+                let (sign, quarters) = if self.zone < 0 { ('-', -self.zone) } else { ('+', self.zone) };
+                say!("time zone set to UTC{}{:02}:{:02}", sign, quarters / 4, quarters % 4 * 15);
+            }
+            HALF_DAY => {
+                self.half_day = value != 0;
+                say!("clock shows {} hours", if self.half_day { 12 } else { 24 });
+            }
+            _ => return,
+        }
+        self.compose(self.panel());
     }
 
     /// Убрать окна программ, которые завершились, не закрыв их: канал такой
@@ -776,6 +806,8 @@ pub fn main() -> u64 {
         menu_open: false,
         power_armed: false,
         clock_offset: None,
+        zone: 0,
+        half_day: false,
         windows: [const { None }; WINDOWS],
         order: [0; WINDOWS],
         shown: 0,
@@ -832,6 +864,8 @@ pub fn main() -> u64 {
                         desktop.compose_window(index, Rect::new(0, top, desktop.window(index).size().0, rows));
                     }
                 }
+                (None, Some(index)) if word & screen::CLOSE != 0 => desktop.remove(index, "closed by its program"),
+                (None, Some(_)) if word & screen::SETTING != 0 => desktop.set(word >> 16 & 0xFF, word & 0xFFFF),
                 _ => {}
             }
             continue;

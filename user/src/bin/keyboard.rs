@@ -56,7 +56,7 @@ fn command(code: u64) {
 /// Перевести код клавиши (набор 1) в символ.
 fn symbol(code: u64) -> Option<u8> {
     const ROWS: [(u64, &[u8]); 4] =
-        [(0x02, b"1234567890-"), (0x10, b"qwertyuiop"), (0x1E, b"asdfghjkl"), (0x2C, b"zxcvbnm,.")];
+        [(0x02, b"1234567890-="), (0x10, b"qwertyuiop"), (0x1E, b"asdfghjkl"), (0x2C, b"zxcvbnm,.")];
     if code == 0x39 {
         return Some(b' ');
     }
