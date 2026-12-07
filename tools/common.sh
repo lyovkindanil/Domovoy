@@ -54,6 +54,7 @@ build_kernel() {
         -drive "format=raw,file=fat:rw:$ESP"
         -drive "if=none,id=disk0,format=raw,file=$DISK"
         -device virtio-blk-pci,drive=disk0,disable-legacy=off
-        -net none
+        -netdev user,id=net0
+        -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=off
     )
 }

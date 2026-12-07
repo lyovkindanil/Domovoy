@@ -28,6 +28,7 @@ const QUEUE_SIZE: u64 = 0x0C;
 const QUEUE_SELECT: u64 = 0x0E;
 const QUEUE_NOTIFY: u64 = 0x10;
 const STATUS: u64 = 0x12;
+const INTERRUPT_STATUS: u64 = 0x13;
 const CAPACITY: u64 = 0x14;
 
 const SECTOR: usize = 512;
@@ -120,6 +121,7 @@ impl Disk {
                 return false;
             }
             self.seen = self.seen.wrapping_add(1);
+            self.register_read(INTERRUPT_STATUS, 1); // чтение снимает сигнал диска, если он всё же был
             if request.add(RESULT as usize).read_volatile() != 0 {
                 return false;
             }
@@ -154,6 +156,9 @@ pub fn main() -> u64 {
     disk.queue = queue;
     disk.request = request;
     disk.register_write(QUEUE_ADDRESS, 4, queue / PAGE);
+    // Драйвер опрашивает диск сам, поэтому просит не присылать прерываний:
+    // иначе невостребованный сигнал диска мешал бы устройствам на той же линии.
+    unsafe { (local(queue + 16 * disk.queue_size) as *mut u16).write_volatile(1) };
     disk.register_write(STATUS, 1, 7);
 
     let sectors = disk.register_read(CAPACITY, 4) | disk.register_read(CAPACITY + 4, 4) << 32;

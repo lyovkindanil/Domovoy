@@ -26,7 +26,7 @@ const USER_STACK_PAGES: u64 = 4;
 const KERNEL_STACK_FRAMES: u64 = 4;
 
 const MAX_TASKS: usize = 64;
-const MAX_RIGHTS: usize = 32;
+const MAX_RIGHTS: usize = 128;
 const MAX_ENDPOINTS: usize = 256;
 const MAX_LOG_LENGTH: u64 = 160;
 
@@ -56,6 +56,17 @@ const SYSCALL_MEMORY_CREATE: u64 = 17;
 const SYSCALL_MEMORY_MAP: u64 = 18;
 const SYSCALL_SPAWN_IMAGE: u64 = 19;
 const MAX_NAME_LENGTH: u64 = 16;
+const MAX_PASSED_RIGHTS: u64 = 16;
+const SYSCALL_INTERRUPT_BIND: u64 = 20;
+const SYSCALL_INTERRUPT_DONE: u64 = 21;
+const SYSCALL_TIMER: u64 = 22;
+const SYSCALL_TIME: u64 = 23;
+
+/// Уведомления ядра приходят в канал как числа с этим старшим признаком;
+/// программы такие числа отправлять не могут, поэтому подделать их нельзя.
+const NOTE: u64 = 0xFFFF_FFFF_0000_0000;
+const NOTE_INTERRUPT: u64 = 1;
+const NOTE_TIMER: u64 = 2;
 
 /// Общая память видна программе по адресу `SHARED_MEMORY_BASE + номер * шаг`.
 const SHARED_MEMORY_BASE: u64 = USER_BASE + (32 << 30);
@@ -89,7 +100,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 11] = [
+static PROGRAMS: [(&str, &[u8]); 12] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -101,6 +112,7 @@ static PROGRAMS: [(&str, &[u8]); 11] = [
     program!("disk"),
     program!("files"),
     program!("shell"),
+    program!("net"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -144,6 +156,10 @@ impl Right {
 struct Endpoint {
     alive: bool,
     generation: u32,
+    /// Уведомления ядра, которые ещё никто не забрал (биты `NOTE_*`).
+    notes: u64,
+    /// Тик, на котором в канал придёт уведомление таймера; 0 — таймер не заведён.
+    timer_at: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -222,6 +238,8 @@ pub struct Kernel {
     pending_interrupts: [u64; DEVICE_LINES],
     /// Какие линии уже отданы драйверам: у линии один владелец.
     claimed_lines: [bool; DEVICE_LINES],
+    /// В какой канал слать уведомление о прерывании линии (номер и поколение канала).
+    line_endpoints: [Option<(usize, u32)>; DEVICE_LINES],
     pub port_accesses: u64,
     pub device_interrupts: u64,
     pub breakpoints: u64,
@@ -274,6 +292,7 @@ pub fn init(log: Log) {
         boosted_picks: 0,
         pending_interrupts: [0; DEVICE_LINES],
         claimed_lines: [false; DEVICE_LINES],
+        line_endpoints: [None; DEVICE_LINES],
         port_accesses: 0,
         device_interrupts: 0,
         breakpoints: 0,
@@ -423,6 +442,13 @@ impl Kernel {
     pub fn on_timer_tick(&mut self) {
         if self.cpu == 0 {
             self.ticks += 1; // время считает первый процессор
+            for index in 0..self.endpoints.len() {
+                let endpoint = &mut self.endpoints[index];
+                if endpoint.alive && endpoint.timer_at != 0 && endpoint.timer_at <= self.ticks {
+                    endpoint.timer_at = 0;
+                    self.post_note(index, NOTE_TIMER);
+                }
+            }
         }
         let before = self.current[self.cpu];
         self.schedule();
@@ -533,6 +559,13 @@ impl Kernel {
             SYSCALL_MEMORY_CREATE => self.syscall_memory_create(trap),
             SYSCALL_MEMORY_MAP => self.syscall_memory_map(trap),
             SYSCALL_SPAWN_IMAGE => self.syscall_spawn_image(trap),
+            SYSCALL_INTERRUPT_BIND => self.syscall_interrupt_bind(trap),
+            SYSCALL_INTERRUPT_DONE => self.syscall_interrupt_done(trap),
+            SYSCALL_TIMER => self.syscall_timer(trap),
+            SYSCALL_TIME => {
+                trap.rax = 0;
+                trap.rdx = self.ticks;
+            }
             _ => trap.rax = DENIED,
         }
     }
@@ -560,6 +593,10 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         };
+        if trap.rsi >= NOTE {
+            trap.rax = DENIED; // так выглядят только уведомления ядра
+            return;
+        }
         let receiver = self.tasks.iter().position(|task| task.state == TaskState::Receiving(endpoint));
         match receiver {
             Some(index) => {
@@ -584,6 +621,13 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         };
+        // Уведомления ядра (прерывание устройства, таймер) идут вне очереди.
+        if self.endpoints[endpoint].notes != 0 {
+            trap.rax = 0;
+            trap.rdx = NOTE | self.endpoints[endpoint].notes;
+            self.endpoints[endpoint].notes = 0;
+            return;
+        }
         let sender = self.tasks.iter().position(|task| task.state == TaskState::Sending(endpoint));
         match sender {
             Some(index) => {
@@ -618,7 +662,7 @@ impl Kernel {
         let index = match self.endpoints.iter().position(|endpoint| !endpoint.alive) {
             Some(index) => index,
             None if self.endpoints.len() < MAX_ENDPOINTS => {
-                self.endpoints.push(Endpoint { alive: false, generation: 0 });
+                self.endpoints.push(Endpoint { alive: false, generation: 0, notes: 0, timer_at: 0 });
                 self.endpoints.len() - 1
             }
             None => {
@@ -663,6 +707,8 @@ impl Kernel {
         };
         self.endpoints[index].alive = false;
         self.endpoints[index].generation += 1;
+        self.endpoints[index].notes = 0;
+        self.endpoints[index].timer_at = 0;
         self.endpoints_closed += 1;
         for task in self.tasks.iter_mut() {
             if task.state == TaskState::Sending(index) || task.state == TaskState::Receiving(index) {
@@ -681,9 +727,17 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         }
-        // Передаваемые права копируются в таблицу новой задачи под номерами 0..4.
+        // Номера передаваемых прав лежат списком в памяти программы; права
+        // копируются в таблицу новой задачи под номерами 0, 1, 2...
+        let (list, count) = (trap.rsi, trap.rdx);
+        let space = self.tasks[self.current[self.cpu]].address_space;
+        if count > MAX_PASSED_RIGHTS || !unsafe { paging::user_range_mapped(space, list, count * 8) } {
+            trap.rax = DENIED;
+            return;
+        }
         let mut rights = Vec::new();
-        for number in [trap.rsi, trap.rdx, trap.r10, trap.r8, trap.r9] {
+        for index in 0..count {
+            let number = unsafe { ((list + index * 8) as *const u64).read_unaligned() };
             let right = self.tasks[self.current[self.cpu]].rights.get(number as usize).copied().flatten();
             if number != DENIED && right.is_none() {
                 trap.rax = DENIED;
@@ -902,6 +956,7 @@ impl Kernel {
             return;
         };
         let line = line as usize;
+        interrupts::resume_device_line(line);
         if self.pending_interrupts[line] > 0 {
             trap.rax = 0;
             trap.rdx = self.pending_interrupts[line];
@@ -912,9 +967,71 @@ impl Kernel {
         }
     }
 
+    /// Положить в канал уведомление ядра: получатель, если ждёт, просыпается.
+    fn post_note(&mut self, endpoint: usize, note: u64) {
+        match self.tasks.iter_mut().find(|task| task.state == TaskState::Receiving(endpoint)) {
+            Some(receiver) => {
+                let waiting = unsafe { &mut *receiver.frame };
+                waiting.rax = 0;
+                waiting.rdx = NOTE | note;
+                receiver.state = TaskState::Ready;
+            }
+            None => self.endpoints[endpoint].notes |= note,
+        }
+    }
+
+    /// Направить прерывания линии в канал: служба получает их там же, где
+    /// запросы клиентов, и ей не нужно ждать в двух местах сразу.
+    fn syscall_interrupt_bind(&mut self, trap: &mut TrapFrame) {
+        let line = match self.right(trap.rdi, RIGHT_RECEIVE) {
+            Ok(Object::Interrupt { line }) => Some(line as usize),
+            _ => None,
+        };
+        let endpoint = match self.right(trap.rsi, RIGHT_RECEIVE) {
+            Ok(Object::Endpoint { index, generation }) => Some((index, generation)),
+            _ => None,
+        };
+        let bound = line.zip(endpoint).map(|(line, endpoint)| {
+            self.line_endpoints[line] = Some(endpoint);
+            interrupts::resume_device_line(line);
+            0
+        });
+        Self::finish(trap, bound);
+    }
+
+    /// Драйвер закончил обслуживать устройство: линию можно открыть снова.
+    fn syscall_interrupt_done(&mut self, trap: &mut TrapFrame) {
+        let Ok(Object::Interrupt { line }) = self.right(trap.rdi, RIGHT_RECEIVE) else {
+            trap.rax = DENIED;
+            return;
+        };
+        interrupts::resume_device_line(line as usize);
+        trap.rax = 0;
+    }
+
+    /// Завести таймер: через `ticks` тиков в канал придёт уведомление.
+    /// У канала один таймер; новый вызов заменяет прежний, ноль отменяет.
+    fn syscall_timer(&mut self, trap: &mut TrapFrame) {
+        let Some(endpoint) = self.endpoint(trap.rdi, RIGHT_RECEIVE) else {
+            trap.rax = DENIED;
+            return;
+        };
+        self.endpoints[endpoint].timer_at = if trap.rsi == 0 { 0 } else { self.ticks + trap.rsi.min(1 << 32) };
+        trap.rax = 0;
+    }
+
     /// Устройство подало сигнал: будим его драйвер или запоминаем сигнал.
     pub fn on_device_interrupt(&mut self, line: usize) {
         self.device_interrupts += 1;
+        // Линия, срабатывающая по уровню, закрыта, пока драйвер не обслужит устройство.
+        interrupts::pause_device_line(line);
+        if let Some((endpoint, generation)) = self.line_endpoints[line] {
+            if self.endpoints[endpoint].alive && self.endpoints[endpoint].generation == generation {
+                self.post_note(endpoint, NOTE_INTERRUPT);
+                self.schedule();
+            }
+            return;
+        }
         match self.tasks.iter_mut().find(|task| task.state == TaskState::AwaitingInterrupt(line)) {
             Some(driver) => {
                 let waiting = unsafe { &mut *driver.frame };

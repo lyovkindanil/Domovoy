@@ -64,12 +64,31 @@ pub fn main() -> u64 {
     // Для каждого известного устройства запускаем его драйвер и даём ему
     // порты именно этого устройства. Ноль означает конец списка.
     const VIRTIO_DISK: u64 = 0x1001_1AF4;
+    const VIRTIO_NETWORK: u64 = 0x1000_1AF4;
+    // Каналы сетевой службы заводим заранее: оболочка получит их в любом случае.
+    let (Some(net_inbox), Some(net_replies)) = (endpoint_create(), endpoint_create()) else { return 1 };
     const VIRTIO_PORTS: u64 = 64;
     while let Some(device) = receive(found) {
         if device == 0 {
             break;
         }
         let ports_base = device >> 32 & 0xFFFF;
+        if device & 0xFFFF_FFFF == VIRTIO_NETWORK && ports_base != 0 {
+            let rights = [
+                device_ports(DEVICES, ports_base, 32),
+                device_memory(DEVICES),
+                device_interrupt(DEVICES, device >> 48 & 0xFF),
+                derive(net_inbox, rights::RECEIVE),
+                derive(net_replies, rights::SEND),
+            ];
+            if rights.iter().any(|right| right.is_none()) {
+                return 1;
+            }
+            say!("virtio network card found, starting the network service");
+            if spawn_all(program::NET, &rights.map(|right| right.unwrap_or(NONE))).is_none() {
+                return 1;
+            }
+        }
         if device & 0xFFFF_FFFF == VIRTIO_DISK && ports_base != 0 {
             let ports = device_ports(DEVICES, ports_base, VIRTIO_PORTS);
             let memory = device_memory(DEVICES);
@@ -87,7 +106,18 @@ pub fn main() -> u64 {
             say!("virtio disk found, starting its driver, the file service and the shell");
             let started = spawn_with(program::DISK, [ports, memory, disk_channel, disk_buffer, NONE]).is_some()
                 && spawn_with(program::FILES, [disk_channel, disk_buffer, files_channel, files_buffer, NONE]).is_some()
-                && spawn_with(program::SHELL, [files_channel, files_buffer, keys_in, LAUNCHER, NONE]).is_some();
+                && spawn_all(
+                    program::SHELL,
+                    &[
+                        files_channel,
+                        files_buffer,
+                        keys_in,
+                        LAUNCHER,
+                        derive(net_inbox, rights::SEND).unwrap_or(NONE),
+                        derive(net_replies, rights::RECEIVE).unwrap_or(NONE),
+                    ],
+                )
+                .is_some();
             if !started {
                 return 1;
             }

@@ -61,6 +61,8 @@ if wait_for "domovoy: boot ok" 240; then
     type_line "cat memo"
     type_line "run hello"
     wait_for "\[hello\] my rights" 40 || true
+    type_line "ping 10.0.2.2"
+    wait_for "\[shell\] 10.0.2.2 answered" 40 || true
 fi
 monitor "quit" 2>/dev/null || true
 wait "$QEMU" 2>/dev/null || true
@@ -86,6 +88,8 @@ expected=(
     "\[hello\] hello from a program loaded from the encrypted disk"
     "\[hello\] my rights: none, as expected"
     "task 'hello' exited with code 0"
+    "\[net\] 10.0.2.2 answered ping, the network works"
+    "\[shell\] 10.0.2.2 answered in under [0-9]* ms"
     "\[disk\] virtio disk ready"
     "\[files\] file boots: this is boot [0-9]* of this volume"
     "\[files\] file note.txt: 900 bytes .*through encryption"

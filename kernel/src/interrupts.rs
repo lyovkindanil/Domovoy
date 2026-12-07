@@ -461,8 +461,37 @@ pub fn open_device_line(line: usize) -> bool {
         }
         io_apic_write(0x11 + input * 2, (*(&raw const CPU_APIC_IDS))[0] << 24);
         io_apic_write(0x10 + input * 2, low);
+        (*(&raw mut OPEN_LINES))[line] = Some((input, low));
     }
     true
+}
+
+/// Как открыта каждая линия: вход контроллера и его настройка.
+static mut OPEN_LINES: [Option<(u32, u32)>; DEVICE_LINES] = [None; DEVICE_LINES];
+const LEVEL_TRIGGERED: u32 = 1 << 15;
+const MASKED: u32 = 1 << 16;
+
+/// Закрыть линию, срабатывающую по уровню, пока драйвер обслуживает
+/// устройство: иначе она срабатывала бы снова и снова.
+pub fn pause_device_line(line: usize) {
+    unsafe {
+        if let Some((input, low)) = (*(&raw const OPEN_LINES))[line] {
+            if low & LEVEL_TRIGGERED != 0 {
+                io_apic_write(0x10 + input * 2, low | MASKED);
+            }
+        }
+    }
+}
+
+/// Снова открыть линию, закрытую `pause_device_line`.
+pub fn resume_device_line(line: usize) {
+    unsafe {
+        if let Some((input, low)) = (*(&raw const OPEN_LINES))[line] {
+            if low & LEVEL_TRIGGERED != 0 {
+                io_apic_write(0x10 + input * 2, low);
+            }
+        }
+    }
 }
 
 fn exception_name(vector: u64) -> &'static str {

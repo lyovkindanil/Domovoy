@@ -32,6 +32,7 @@ pub mod program {
     pub const DISK: u64 = 8;
     pub const FILES: u64 = 9;
     pub const SHELL: u64 = 10;
+    pub const NET: u64 = 11;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -63,6 +64,10 @@ const SYS_MEMORY_ALLOCATE: u64 = 16;
 const SYS_MEMORY_CREATE: u64 = 17;
 const SYS_MEMORY_MAP: u64 = 18;
 const SYS_SPAWN_IMAGE: u64 = 19;
+const SYS_INTERRUPT_BIND: u64 = 20;
+const SYS_INTERRUPT_DONE: u64 = 21;
+const SYS_TIMER: u64 = 22;
+const SYS_TIME: u64 = 23;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -140,14 +145,20 @@ pub fn close(right: u64) -> bool {
     syscall(SYS_CLOSE, right, 0, 0, 0).0 == 0
 }
 
-/// Запустить программу и передать ей до трёх прав (они станут её правами 0, 1 и 2).
-pub fn spawn(program: u64, rights: [u64; 3]) -> Option<u64> {
-    spawn_with(program, [rights[0], rights[1], rights[2], NONE, NONE])
+/// Запустить программу и передать ей права: они станут её правами 0, 1, 2...
+/// `NONE` в списке оставляет соответствующий номер пустым.
+pub fn spawn_all(program: u64, rights: &[u64]) -> Option<u64> {
+    value(syscall(SYS_SPAWN, program, rights.as_ptr() as u64, rights.len() as u64, 0))
 }
 
-/// Запустить программу и передать ей до пяти прав (они станут её правами 0..4).
+/// Запустить программу и передать ей до трёх прав.
+pub fn spawn(program: u64, rights: [u64; 3]) -> Option<u64> {
+    spawn_all(program, &rights)
+}
+
+/// Запустить программу и передать ей до пяти прав.
 pub fn spawn_with(program: u64, rights: [u64; 5]) -> Option<u64> {
-    value(syscall6(SYS_SPAWN, program, rights[0], rights[1], rights[2], rights[3], rights[4]))
+    spawn_all(program, &rights)
 }
 
 /// Дождаться следующего события из ИИ-шины. Возвращает (вид события, номер задачи).
@@ -216,6 +227,43 @@ pub fn spawn_image(launcher: u64, memory: u64, length: u64, name: &str, right: u
     value(syscall6(SYS_SPAWN_IMAGE, launcher, memory, length, name.as_ptr() as u64, name.len() as u64, right))
 }
 
+/// Уведомление ядра, пришедшее в канал вместо сообщения: биты `INTERRUPT`
+/// и `TIMER`. Программы такие числа отправлять не могут.
+pub mod note {
+    pub const BASE: u64 = 0xFFFF_FFFF_0000_0000;
+    pub const INTERRUPT: u64 = 1;
+    pub const TIMER: u64 = 2;
+}
+
+/// Направить прерывания устройства в канал: они будут приходить туда уведомлениями.
+pub fn interrupt_bind(interrupt: u64, endpoint: u64) -> bool {
+    syscall(SYS_INTERRUPT_BIND, interrupt, endpoint, 0, 0).0 == 0
+}
+
+/// Сообщить, что устройство обслужено и его прерывания можно принимать снова.
+pub fn interrupt_done(interrupt: u64) -> bool {
+    syscall(SYS_INTERRUPT_DONE, interrupt, 0, 0, 0).0 == 0
+}
+
+/// Завести таймер канала: через `ticks` тиков (по 10 мс) в него придёт уведомление.
+pub fn timer(endpoint: u64, ticks: u64) -> bool {
+    syscall(SYS_TIMER, endpoint, ticks, 0, 0).0 == 0
+}
+
+/// Время с загрузки системы в тиках по 10 мс.
+pub fn time() -> u64 {
+    syscall(SYS_TIME, 0, 0, 0, 0).1
+}
+
+/// Как клиент разговаривает с сетевой службой: запросы уходят в один
+/// канал, ответы приходят из другого.
+pub mod net {
+    /// Проверить связь с узлом; адрес IPv4 в младших 32 битах. Ответ —
+    /// время отклика в тиках или `FAILED`.
+    pub const PING: u64 = 1;
+    pub const FAILED: u64 = 0xFFFF_FFFF;
+}
+
 /// Как клиент разговаривает с файловой службой. Запрос — одно число:
 /// действие в старшем байте и аргумент; имя файла лежит в начале общей
 /// памяти, данные — с байта `DATA`.
@@ -232,8 +280,8 @@ pub mod files {
     /// Запись каталога с номером из аргумента. Ответ — размер файла (имя
     /// кладётся в общую память) или `EMPTY`, если запись свободна.
     pub const ENTRY: u64 = 3;
-    pub const EMPTY: u64 = u64::MAX - 1;
-    pub const FAILED: u64 = u64::MAX;
+    pub const EMPTY: u64 = (1 << 62) + 1;
+    pub const FAILED: u64 = 1 << 62;
 }
 
 /// Строка фиксированного размера для форматирования без кучи.

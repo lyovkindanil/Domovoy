@@ -73,7 +73,9 @@ pub fn main() -> u64 {
                     let command = read(bus, device, function, 0x04) & 0xFFFF;
                     port_write(PORTS, DATA, 2, command | 0x5);
                 }
-                if !send(REPORT, (id & 0xFFFF_FFFF) | ports << 32) {
+                // Сообщение для init: кто это, где его порты и какая у него линия прерывания.
+                let line = read(bus, device, function, 0x3C) & 0xFF;
+                if !send(REPORT, (id & 0xFFFF_FFFF) | ports << 32 | line << 48) {
                     return 1;
                 }
                 found += 1;

@@ -12,6 +12,8 @@ const FILES: u64 = 0;
 const BUFFER: u64 = 1;
 const KEYS: u64 = 2;
 const LAUNCHER: u64 = 3;
+const NET: u64 = 4;
+const NET_REPLIES: u64 = 5;
 
 const NAME: usize = 48;
 
@@ -88,12 +90,37 @@ impl Shell {
         }
     }
 
+    /// Проверить связь с узлом по адресу вида 10.0.2.2.
+    fn ping(&mut self, text: &str) {
+        let mut address = 0u64;
+        let mut parts = 0;
+        for part in text.split('.') {
+            match part.parse::<u8>() {
+                Ok(byte) => address = address << 8 | byte as u64,
+                Err(_) => parts = 9,
+            }
+            parts += 1;
+        }
+        if parts != 4 {
+            say!("usage: ping A.B.C.D");
+            return;
+        }
+        if !send(NET, net::PING << 56 | address) {
+            say!("no network service");
+            return;
+        }
+        match receive(NET_REPLIES) {
+            Some(ticks) if ticks != net::FAILED => say!("{} answered in under {} ms", text, (ticks + 1) * 10),
+            _ => say!("{} did not answer", text),
+        }
+    }
+
     fn execute(&mut self, line: &str) {
         let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, ping A.B.C.D"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
@@ -101,6 +128,7 @@ impl Shell {
                 None => say!("usage: write NAME TEXT"),
             },
             "run" => self.run(rest),
+            "ping" => self.ping(rest),
             _ => say!("unknown command: {} (try help)", command),
         }
     }
