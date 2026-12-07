@@ -14,6 +14,12 @@ pub fn main() -> u64 {
     if receive(REQUESTS).is_some() {
         return 1;
     }
+    // Долгий счёт без системных вызовов, одновременно с таким же в rogue:
+    // ядро обязано делить процессор между ними по таймеру.
+    let mut counter = 0u64;
+    for step in 0..60_000_000u64 {
+        counter = core::hint::black_box(counter.wrapping_add(step));
+    }
     for number in 1..=3u64 {
         if !send(REQUESTS, number) {
             return 1;
