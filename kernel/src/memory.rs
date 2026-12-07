@@ -1,0 +1,121 @@
+//! Физическая память: разбор карты памяти UEFI и простейший выделитель кадров.
+
+pub const FRAME_SIZE: u64 = 4096;
+
+/// Тип области «обычная свободная память» в карте UEFI.
+const CONVENTIONAL_MEMORY: u32 = 7;
+
+/// Память ниже 1 МиБ не трогаем: там живут таблицы прошивки и старые устройства.
+const LOW_MEMORY_LIMIT: u64 = 0x10_0000;
+
+/// Запись карты памяти UEFI.
+#[repr(C)]
+pub struct MemoryDescriptor {
+    pub kind: u32,
+    pub physical_start: u64,
+    pub virtual_start: u64,
+    pub number_of_pages: u64,
+    pub attribute: u64,
+}
+
+/// Карта памяти, полученная от прошивки. Размер одной записи задаёт прошивка,
+/// и он может быть больше размера `MemoryDescriptor`.
+#[derive(Clone, Copy)]
+pub struct MemoryMap {
+    base: *const u8,
+    size: usize,
+    descriptor_size: usize,
+}
+
+impl MemoryMap {
+    pub fn new(base: *const u8, size: usize, descriptor_size: usize) -> Self {
+        MemoryMap { base, size, descriptor_size }
+    }
+
+    pub fn len(&self) -> usize {
+        if self.descriptor_size == 0 {
+            0
+        } else {
+            self.size / self.descriptor_size
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&MemoryDescriptor> {
+        if index >= self.len() {
+            return None;
+        }
+        // Буфер выровнен по 8 байтам, записи лежат подряд с шагом descriptor_size.
+        Some(unsafe { &*(self.base.add(index * self.descriptor_size) as *const MemoryDescriptor) })
+    }
+
+    /// Свободные области выше 1 МиБ в виде (начало, конец).
+    fn usable_region(&self, index: usize) -> Option<(u64, u64)> {
+        let descriptor = self.get(index)?;
+        if descriptor.kind != CONVENTIONAL_MEMORY {
+            return None;
+        }
+        let start = descriptor.physical_start.max(LOW_MEMORY_LIMIT);
+        let end = descriptor.physical_start + descriptor.number_of_pages * FRAME_SIZE;
+        if start < end {
+            Some((start, end))
+        } else {
+            None
+        }
+    }
+
+    pub fn summary(&self) -> MemorySummary {
+        let mut summary = MemorySummary { usable_bytes: 0, usable_regions: 0, largest_region_bytes: 0 };
+        for index in 0..self.len() {
+            if let Some((start, end)) = self.usable_region(index) {
+                let bytes = end - start;
+                summary.usable_bytes += bytes;
+                summary.usable_regions += 1;
+                summary.largest_region_bytes = summary.largest_region_bytes.max(bytes);
+            }
+        }
+        summary
+    }
+}
+
+pub struct MemorySummary {
+    pub usable_bytes: u64,
+    pub usable_regions: usize,
+    pub largest_region_bytes: u64,
+}
+
+/// Выделитель физических кадров: выдаёт свободные кадры по порядку и не умеет
+/// их возвращать. Этого хватает, чтобы построить таблицы страниц и кучу ядра;
+/// полноценный выделитель придёт ему на смену.
+pub struct FrameAllocator {
+    map: MemoryMap,
+    region: usize,
+    next: u64,
+    allocated: u64,
+}
+
+impl FrameAllocator {
+    pub fn new(map: MemoryMap) -> Self {
+        FrameAllocator { map, region: 0, next: 0, allocated: 0 }
+    }
+
+    /// Выдать физический адрес свободного кадра размером 4 КиБ.
+    pub fn allocate(&mut self) -> Option<u64> {
+        while self.region < self.map.len() {
+            if let Some((start, end)) = self.map.usable_region(self.region) {
+                let candidate = self.next.max(start);
+                if candidate + FRAME_SIZE <= end {
+                    self.next = candidate + FRAME_SIZE;
+                    self.allocated += 1;
+                    return Some(candidate);
+                }
+            }
+            self.region += 1;
+            self.next = 0;
+        }
+        None
+    }
+
+    pub fn allocated_frames(&self) -> u64 {
+        self.allocated
+    }
+}

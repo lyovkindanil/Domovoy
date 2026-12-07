@@ -1,0 +1,43 @@
+# Общая часть скриптов запуска: сборка ядра и подготовка загрузочного раздела.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD="$ROOT/build"
+ESP="$BUILD/esp"
+
+find_ovmf() {
+    local dir
+    for dir in /usr/share/OVMF /usr/share/ovmf /usr/share/edk2/ovmf /usr/share/edk2/x64 /opt/homebrew/share/qemu /usr/local/share/qemu; do
+        local code vars
+        for code in OVMF_CODE_4M.fd OVMF_CODE.fd OVMF_CODE.4m.fd edk2-x86_64-code.fd; do
+            if [ -f "$dir/$code" ]; then
+                OVMF_CODE="$dir/$code"
+                for vars in OVMF_VARS_4M.fd OVMF_VARS.fd OVMF_VARS.4m.fd edk2-i386-vars.fd; do
+                    if [ -f "$dir/$vars" ]; then
+                        OVMF_VARS="$dir/$vars"
+                        return 0
+                    fi
+                done
+            fi
+        done
+    done
+    echo "Не найдена прошивка OVMF. Установите пакет ovmf (Linux) или qemu (macOS)." >&2
+    return 1
+}
+
+# build_kernel [дополнительные аргументы cargo]
+build_kernel() {
+    (cd "$ROOT/kernel" && cargo build --release "$@")
+    mkdir -p "$ESP/EFI/BOOT"
+    # Прошивка UEFI ищет загрузчик по этому стандартному пути.
+    cp "$ROOT/kernel/target/x86_64-unknown-uefi/release/domovoy-kernel.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
+    find_ovmf
+    cp "$OVMF_VARS" "$BUILD/ovmf-vars.fd"
+    QEMU_ARGS=(
+        -machine q35 -m 512M
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
+        -drive "if=pflash,format=raw,file=$BUILD/ovmf-vars.fd"
+        -drive "format=raw,file=fat:rw:$ESP"
+        -net none
+    )
+}
