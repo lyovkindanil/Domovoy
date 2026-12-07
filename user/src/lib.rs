@@ -397,6 +397,10 @@ pub mod screen {
         pub const CLOSED: u64 = 1 << 43;
         /// Щелчок мышью внутри окна: место в битах 0–15 и 16–31.
         pub const CLICK: u64 = 1 << 44;
+        /// Служба просит изменить размер окна (его разворачивают или
+        /// возвращают): ширина в битах 0–15, высота в битах 16–31. Программа
+        /// либо отвечает `Window::resize`, либо оставляет окно как есть.
+        pub const RESIZE: u64 = 1 << 45;
     }
 
     /// Окно программы на экране.
@@ -407,6 +411,19 @@ pub mod screen {
         pub events: u64,
         /// Право окна: по нему программа говорит со службой экрана о нём.
         link: u64,
+        /// Право на память окна и заголовок: нужны, чтобы сменить размер.
+        memory: u64,
+        title: [u8; TITLE_LENGTH],
+    }
+
+    /// Завести память окна нужного размера с заголовком в конце и отдать её
+    /// службе экрана. Возвращает право на память и её адрес.
+    fn surface(link: u64, title: &[u8; TITLE_LENGTH], width: usize, height: usize) -> Option<(u64, *mut u8)> {
+        let bytes = width * height * 4;
+        let memory = memory_create(((bytes + TITLE_LENGTH + 4095) / 4096) as u64)?;
+        let pixels = memory_map(memory)?;
+        unsafe { core::ptr::copy_nonoverlapping(title.as_ptr(), pixels.add(bytes), TITLE_LENGTH) };
+        send_right(link, SURFACE | (height as u64) << 16 | width as u64, memory).then_some((memory, pixels))
     }
 
     /// Окно, которое служба экрана согласилась завести, но у которого ещё
@@ -434,14 +451,12 @@ pub mod screen {
 
         /// Задать заголовок и размер окна и показать его.
         pub fn create(self, title: &str, width: usize, height: usize) -> Option<Window> {
-            let bytes = width * height * 4;
-            let memory = memory_create(((bytes + TITLE_LENGTH + 4095) / 4096) as u64)?;
-            let pixels = memory_map(memory)?;
-            let title = &title.as_bytes()[..title.len().min(TITLE_LENGTH - 1)];
-            unsafe { core::ptr::copy_nonoverlapping(title.as_ptr(), pixels.add(bytes), title.len()) };
-            let shown = send_right(self.link, SURFACE | (height as u64) << 16 | width as u64, memory);
+            let mut name = [0; TITLE_LENGTH];
+            let length = title.len().min(TITLE_LENGTH - 1);
+            name[..length].copy_from_slice(&title.as_bytes()[..length]);
+            let (memory, pixels) = surface(self.link, &name, width, height)?;
             let surface = Surface::new(pixels as *mut u32, width, height);
-            shown.then_some(Window { surface, events: self.events, link: self.link })
+            Some(Window { surface, events: self.events, link: self.link, memory, title: name })
         }
     }
 
@@ -454,6 +469,17 @@ pub mod screen {
         /// Сообщить, что содержимое окна изменилось и его пора показать.
         pub fn show(&self) -> bool {
             send(self.link, DAMAGE)
+        }
+
+        /// Сменить размер окна: заводится новая память, старая возвращается
+        /// системе. Содержимое нужно нарисовать заново.
+        pub fn resize(&mut self, width: usize, height: usize) -> bool {
+            let Some((memory, pixels)) = surface(self.link, &self.title, width, height) else { return false };
+            memory_unmap(self.memory);
+            drop_right(self.memory);
+            self.memory = memory;
+            self.surface = Surface::new(pixels as *mut u32, width, height);
+            true
         }
 
         /// То же, если изменилась только полоса строк окна.

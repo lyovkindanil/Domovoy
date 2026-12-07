@@ -163,6 +163,12 @@ struct Window {
     badge: u64,
     /// Окно системной программы: его нельзя закрыть.
     system: bool,
+    /// Окно свёрнуто: его нет на экране, но оно есть на панели задач.
+    minimized: bool,
+    /// Окно развёрнуто на весь экран: здесь его прежние место и размер.
+    restore: Option<(i32, i32, usize, usize)>,
+    /// Куда встанет окно, когда программа пришлёт память нового размера.
+    place: Option<(i32, i32)>,
 }
 
 impl Window {
@@ -243,6 +249,52 @@ impl Desktop {
 
     fn is_shown(&self, index: usize) -> bool {
         self.order[..self.shown].contains(&index)
+    }
+
+    /// Есть ли у окна кнопка на панели задач: оно показано или свёрнуто.
+    fn is_listed(&self, index: usize) -> bool {
+        matches!(self.windows.get(index), Some(Some(window)) if window.surface.is_some())
+    }
+
+    /// Свернуть окно: оно исчезает с экрана и остаётся на панели задач.
+    fn minimize(&mut self, index: usize) {
+        let Some(place) = self.order[..self.shown].iter().position(|&shown| shown == index) else { return };
+        self.order.copy_within(place + 1..self.shown, place);
+        self.shown -= 1;
+        self.dragged = None;
+        if let Some(window) = self.windows[index].as_mut() {
+            window.minimized = true;
+        }
+        self.compose(self.back.bounds());
+        say!("window {} minimized", self.window(index).name());
+    }
+
+    /// Вернуть свёрнутое окно на экран, поверх остальных.
+    fn restore(&mut self, index: usize) {
+        if let Some(window) = self.windows[index].as_mut() {
+            window.minimized = false;
+        }
+        self.order[self.shown] = index;
+        self.shown += 1;
+        self.compose(self.back.bounds());
+        say!("window {} restored", self.window(index).name());
+    }
+
+    /// Развернуть окно на весь экран или вернуть прежний размер. Память окна
+    /// принадлежит программе, поэтому служба только просит её сменить размер.
+    fn toggle_maximized(&mut self, index: usize) {
+        let (width, height) = (self.screen.width - 24, (self.height() - PANEL_HEIGHT - 12 - TITLE_HEIGHT) as usize);
+        let Some(window) = self.windows[index].as_mut() else { return };
+        let Some(surface) = &window.surface else { return };
+        let (place, size) = match window.restore.take() {
+            Some((x, y, width, height)) => ((x, y), (width, height)),
+            None => {
+                window.restore = Some((window.x, window.y, surface.width, surface.height));
+                ((12, 12), (width, height))
+            }
+        };
+        window.place = Some(place);
+        post(window.events, screen::event::RESIZE | (size.1 as u64) << 16 | size.0 as u64);
     }
 
     /// Панель задач: плавает над нижним краем экрана.
@@ -351,7 +403,7 @@ impl Desktop {
         HEADING.draw(&self.back, bar.x + 7 + (BUTTON - HEADING.width("D")) / 2, top + 5, INK, "D");
         self.back.fill(bar.x + 63, bar.y + 16, 1, 28, EDGE);
         let mut left = TASKS_LEFT;
-        for index in (0..WINDOWS).filter(|&index| self.is_shown(index)) {
+        for index in (0..WINDOWS).filter(|&index| self.is_listed(index)) {
             let active = index == self.active();
             if active {
                 self.back.round_fill(left, top, TASK_STEP - 8, BUTTON, BUTTON_RADIUS, corner::ALL, PILL);
@@ -505,6 +557,9 @@ impl Desktop {
                     memory: NONE,
                     badge,
                     system,
+                    minimized: false,
+                    restore: None,
+                    place: None,
                 });
             }
             _ => {
@@ -524,18 +579,32 @@ impl Desktop {
 
     /// Программа отдала память окна: проверяем её и показываем окно.
     fn attach(&mut self, index: usize, width: usize, height: usize, memory: u64) {
-        let waiting = matches!(self.windows.get(index), Some(Some(window)) if window.surface.is_none());
         let bytes = width * height * 4;
         // Памяти должно хватать на заявленный размер: иначе служба вышла бы
         // за её пределы.
         let fits = (64..=self.screen.width).contains(&width)
             && (32..=self.screen.height).contains(&height)
             && memory_size(memory).is_some_and(|pages| pages as usize * 4096 >= bytes + screen::TITLE_LENGTH);
-        let pixels = if waiting && fits { memory_map(memory) } else { None };
+        let pixels = if fits && self.windows[index].is_some() { memory_map(memory) } else { None };
         let Some(pixels) = pixels else {
             drop_right(memory);
             return;
         };
+        let surface = Surface::new(pixels as *mut u32, width, height);
+        if self.is_listed(index) {
+            // Программа сменила размер окна: прежняя память больше не нужна.
+            let Some(window) = self.windows[index].as_mut() else { return };
+            memory_unmap(window.memory);
+            drop_right(window.memory);
+            window.surface = Some(surface);
+            window.memory = memory;
+            if let Some((x, y)) = window.place.take() {
+                (window.x, window.y) = (x, y);
+            }
+            self.compose(self.back.bounds());
+            say!("window {} resized to {}x{}", self.window(index).name(), width, height);
+            return;
+        }
         // Большие окна встают посередине у верхнего края, небольшие —
         // лесенкой справа.
         let small = |index: &usize| self.window(*index).size().0 * 2 <= self.width();
@@ -549,7 +618,7 @@ impl Desktop {
         let title = unsafe { core::slice::from_raw_parts(pixels.add(bytes), screen::TITLE_LENGTH) };
         window.title_length = title.iter().position(|&byte| !byte.is_ascii_graphic() && byte != b' ').unwrap_or(title.len());
         window.title[..window.title_length].copy_from_slice(&title[..window.title_length]);
-        window.surface = Some(Surface::new(pixels as *mut u32, width, height));
+        window.surface = Some(surface);
         window.memory = memory;
         (window.x, window.y) = (x.max(0), y);
         self.order[self.shown] = index;
@@ -663,9 +732,14 @@ impl Desktop {
         if bar.contains(x, y) {
             // Кнопки окон на панели задач идут в порядке номеров окон.
             let task = (x - TASKS_LEFT) / TASK_STEP;
-            let shown = (0..WINDOWS).filter(|&index| self.is_shown(index)).nth(task.max(0) as usize);
-            if let (true, Some(index)) = (x >= TASKS_LEFT, shown) {
-                self.raise(index);
+            // Кнопка возвращает свёрнутое окно, сворачивает активное и
+            // поднимает наверх любое другое.
+            let listed = (0..WINDOWS).filter(|&index| self.is_listed(index)).nth(task.max(0) as usize);
+            match listed.filter(|_| x >= TASKS_LEFT) {
+                Some(index) if !self.is_shown(index) => self.restore(index),
+                Some(index) if index == self.active() => self.minimize(index),
+                Some(index) => self.raise(index),
+                None => {}
             }
             return;
         }
@@ -682,6 +756,10 @@ impl Desktop {
             if !window.system {
                 self.remove(index, "closed");
             }
+        } else if x >= frame.x + frame.width - 96 {
+            self.toggle_maximized(index);
+        } else if x >= frame.x + frame.width - 140 {
+            self.minimize(index);
         } else {
             self.dragged = Some((index, x - frame.x, y - frame.y));
         }

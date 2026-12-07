@@ -84,6 +84,19 @@ if wait_for "domovoy: boot ok" 240; then
     # закрывают кнопкой в углу.
     monitor "mouse_move -100 0" "mouse_move -100 0" "mouse_move -100 0" "mouse_button 1" "mouse_button 0"
     wait_for "active window: Terminal" 20 || true
+    # Кнопки окна: развернуть на весь экран, вернуть, свернуть; кнопка на
+    # панели задач возвращает свёрнутое окно.
+    monitor "mouse_move 102 -43" "mouse_move 102 -43" "mouse_move 102 -43" "mouse_move 102 -43" \
+        "mouse_move 102 -43" "mouse_move 102 -43" "mouse_move 102 -43" "mouse_move 102 -43" "mouse_button 1" "mouse_button 0"
+    wait_for "window Terminal resized to 1256x656" 20 || true
+    monitor "mouse_move 40 0" "mouse_button 1" "mouse_button 0"
+    wait_for "window Terminal resized to 1186x624" 20 || true
+    monitor "mouse_move -80 0" "mouse_button 1" "mouse_button 0"
+    wait_for "window Terminal minimized" 20 || true
+    monitor "mouse_move -121 88" "mouse_move -121 88" "mouse_move -121 88" "mouse_move -121 88" \
+        "mouse_move -121 88" "mouse_move -121 88" "mouse_move -121 88" "mouse_move -121 88" "mouse_button 1" "mouse_button 0"
+    wait_for "window Terminal restored" 20 || true
+    monitor "mouse_move 64 -120" "mouse_move 64 -120" "mouse_move 64 -120"
     monitor "mouse_move -50 90" "mouse_move 0 90" "mouse_move 0 90" "mouse_move 0 90" "mouse_button 1" "mouse_button 0"
     wait_for "active window: About" 20 || true
     monitor "mouse_move 102 -107" "mouse_move 102 -107" "mouse_move 102 -107" "mouse_move 102 -107" \
@@ -150,6 +163,10 @@ expected=(
     "\[about\] key k"
     "\[screen\] active window: Terminal"
     "\[screen\] active window: About"
+    "\[screen\] window Terminal resized to 1256x656"
+    "\[screen\] window Terminal resized to 1186x624"
+    "\[screen\] window Terminal minimized"
+    "\[screen\] window Terminal restored"
     "\[screen\] window About placed at 7[0-9][0-9], 2[0-9][0-9]"
     "\[screen\] window About closed"
     "\[about\] window closed, exiting"

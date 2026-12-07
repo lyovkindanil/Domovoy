@@ -115,7 +115,7 @@ pub fn main() -> u64 {
     // Окно занимает почти весь экран над панелью задач.
     let width = (request.screen_width.saturating_sub(80)).clamp(320, 34 + COLUMNS * CELL_WIDTH as usize);
     let height = request.screen_height.saturating_sub(176).max(160);
-    let Some(window) = request.create("Terminal", width, height) else { return 1 };
+    let Some(mut window) = request.create("Terminal", width, height) else { return 1 };
     if !log_bind(LOG, window.events) {
         return 1;
     }
@@ -135,6 +135,14 @@ pub fn main() -> u64 {
                         break;
                     }
                 }
+                content.draw(&window.surface);
+                window.show();
+            }
+            continue;
+        }
+        if word & event::RESIZE != 0 {
+            // Окно развернули или вернули к прежнему размеру.
+            if window.resize((word & 0xFFFF) as usize, (word >> 16 & 0xFFFF) as usize) {
                 content.draw(&window.surface);
                 window.show();
             }
