@@ -63,6 +63,7 @@ const SYSCALL_POST: u64 = 28;
 const SYSCALL_MEMORY_SIZE: u64 = 29;
 const SYSCALL_RIGHT_DROP: u64 = 30;
 const SYSCALL_RIGHT_CHECK: u64 = 31;
+const SYSCALL_POWER_OFF: u64 = 32;
 /// Сколько сообщений, отправленных без ожидания, может лежать в канале.
 const POST_QUEUE_LENGTH: usize = 64;
 const SYSCALL_INTERRUPT_DONE: u64 = 21;
@@ -125,7 +126,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 13] = [
+static PROGRAMS: [(&str, &[u8]); 14] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -139,6 +140,7 @@ static PROGRAMS: [(&str, &[u8]); 13] = [
     program!("shell"),
     program!("net"),
     program!("screen"),
+    program!("clock"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -166,6 +168,8 @@ enum Object {
     Launcher,
     /// Экран машины и журнал системы: право службы экрана.
     Screen,
+    /// Возможность выключить компьютер.
+    Power,
 }
 
 /// Право: объект и разрешённые действия с ним.
@@ -180,6 +184,7 @@ pub struct Right {
 
 impl Right {
     pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
+    pub const POWER: Right = Right { object: Object::Power, allowed: RIGHT_SEND, badge: 0 };
     pub const SCREEN: Right = Right { object: Object::Screen, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
     pub const LAUNCHER: Right = Right { object: Object::Launcher, allowed: RIGHT_SEND, badge: 0 };
     pub const DEVICES: Right = Right { object: Object::Devices, allowed: RIGHT_MANAGE, badge: 0 };
@@ -280,6 +285,8 @@ pub struct Kernel {
     line_endpoints: [Option<(usize, u32)>; DEVICE_LINES],
     /// Экран; `None`, если его нет.
     pub screen: Option<Screen>,
+    /// Как выключить компьютер: порт и значение из таблиц ACPI.
+    pub power_off: Option<(u16, u16)>,
     /// Канал, в который приходит уведомление о новых строках журнала, и
     /// отправлено ли уже уведомление о непрочитанных.
     log_endpoint: Option<(usize, u32)>,
@@ -340,6 +347,7 @@ pub fn init(log: Log) {
         claimed_lines: [false; DEVICE_LINES],
         line_endpoints: [None; DEVICE_LINES],
         screen: None,
+        power_off: None,
         log_endpoint: None,
         log_announced: false,
         port_accesses: 0,
@@ -602,6 +610,16 @@ impl Kernel {
             SYSCALL_LOG => self.syscall_log(trap),
             SYSCALL_SEND | SYSCALL_SEND_RIGHT => self.syscall_send(trap),
             SYSCALL_POST => self.syscall_post(trap),
+            SYSCALL_POWER_OFF => {
+                // Выключить компьютер. Если получилось, вызов не возвращается.
+                let allowed = matches!(self.right(trap.rdi, RIGHT_SEND), Ok(Object::Power));
+                if let (true, Some((port, value))) = (allowed, self.power_off) {
+                    let name = &self.tasks[self.current[self.cpu]].name;
+                    let _ = writeln!(self.log, "[kernel] power off requested by '{}'", name);
+                    crate::arch::port_write(port, 2, value as u32);
+                }
+                trap.rax = DENIED;
+            }
             SYSCALL_MEMORY_SIZE => {
                 // Сколько страниц в участке общей памяти: получатель чужой
                 // памяти проверяет это, прежде чем ей пользоваться.

@@ -31,7 +31,10 @@ link = socket.socket(socket.AF_UNIX)
 link.connect(sys.argv[1])
 time.sleep(0.3)
 for command in sys.argv[2:]:
-    link.send((command + "\n").encode())
+    try:
+        link.send((command + "\n").encode())
+    except OSError:
+        break  # виртуальная машина уже завершилась
     time.sleep(0.2)
 PYTHON
 }
@@ -39,6 +42,7 @@ PYTHON
 # Сначала самопроверка при загрузке, затем настоящие нажатия клавиш:
 # драйвер клавиатуры должен собрать из них строку.
 booted=0
+powered_off=0
 if wait_for "domovoy: boot ok" 240; then
     booted=1
     # Набрать строку на клавиатуре виртуальной машины и нажать Enter.
@@ -96,6 +100,21 @@ if wait_for "domovoy: boot ok" 240; then
     sleep 3
     monitor "sendkey q"
     wait_for "its program is gone" 20 || true
+    # Выключение из меню «Пуск»: первый щелчок по кнопке спрашивает, второй
+    # выключает. Виртуальная машина должна завершиться сама.
+    monitor "mouse_move -76 94" "mouse_move -76 94" "mouse_button 1" "mouse_button 0"
+    sleep 1
+    monitor "mouse_move 108 -20" "mouse_move 108 -20" "mouse_move 108 -20" "mouse_move 108 -20" \
+        "mouse_button 1" "mouse_button 0" "mouse_button 1" "mouse_button 0"
+    wait_for "power off requested" 20 || true
+    powered_off=0
+    for _ in $(seq 1 20); do
+        if ! kill -0 "$QEMU" 2>/dev/null; then
+            powered_off=1
+            break
+        fi
+        sleep 0.5
+    done
 fi
 monitor "quit" 2>/dev/null || true
 wait "$QEMU" 2>/dev/null || true
@@ -124,6 +143,9 @@ expected=(
     "\[about\] window closed, exiting"
     "task 'about' exited with code 0"
     "\[shell\] commands: help, ls"
+    "\[ok\] power: ACPI power off through port"
+    "\[clock\] clock read: 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9:]* UTC"
+    "\[kernel\] power off requested by 'screen'"
     "\[screen\] start menu opened"
     "\[screen\] start menu: opening About"
     "\[about\] quitting and leaving the window behind"
@@ -162,6 +184,11 @@ done
 # Текст файла не должен встречаться в образе диска: на диск идёт только шифртекст.
 if grep -aq "DOMOVOY SECRET NOTE\|kept safe\|loaded from the encrypted disk" "$DISK"; then
     echo "В образе диска найден незашифрованный текст файла." >&2
+    missing=1
+fi
+
+if [ "$booted" -eq 1 ] && [ "${powered_off:-0}" -ne 1 ]; then
+    echo "Виртуальная машина не выключилась по кнопке в меню." >&2
     missing=1
 fi
 

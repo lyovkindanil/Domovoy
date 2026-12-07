@@ -49,13 +49,21 @@ pub fn main() -> u64 {
         derive(keys, rights::RECEIVE),
     ];
     let [Some(screen_in), Some(input_out), Some(windows), Some(keys_out), Some(keys_in)] = rights else { return 1 };
-    if spawn(program::SCREEN, [SCREEN, screen_in, keys_out]).is_none() {
+    // Право выключить компьютер достаётся службе экрана: кнопка в меню «Пуск».
+    const POWER: u64 = 4;
+    if spawn_all(program::SCREEN, &[SCREEN, screen_in, keys_out, POWER]).is_none() {
         return 1;
     }
 
     // Драйверы — обычные программы. Каждый получает только свои порты и свою
     // линию прерывания, выделенные из права на все устройства.
     const DEVICES: u64 = 1;
+    // Драйвер часов сообщает службе экрана текущее время.
+    let clock = [device_ports(DEVICES, 0x70, 2), derive_badged(screen_inbox, rights::SEND, screen::BADGE_CLOCK)];
+    let [Some(clock_ports), Some(clock_out)] = clock else { return 1 };
+    if spawn(program::CLOCK, [clock_ports, clock_out, NONE]).is_none() {
+        return 1;
+    }
     let pci_ports = device_ports(DEVICES, 0xCF8, 8);
     let keyboard_ports = device_ports(DEVICES, 0x60, 5);
     let keyboard_line = device_interrupt(DEVICES, 1);

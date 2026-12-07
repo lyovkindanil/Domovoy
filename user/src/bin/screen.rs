@@ -18,6 +18,8 @@ const SCREEN: u64 = 0;
 const INBOX: u64 = 1;
 /// Канал оболочки: туда уходит набранное в окне терминала.
 const KEYS: u64 = 2;
+/// Право выключить компьютер.
+const POWER: u64 = 3;
 
 // Цвета из прототипа оболочки: тёмная тема с янтарным акцентом.
 const DESKTOP: u32 = 0x0F1218;
@@ -186,6 +188,29 @@ fn draw_wallpaper(surface: &Surface) {
     }
 }
 
+/// День месяца и номер месяца (с нуля) по числу дней с начала 2000 года.
+fn date(mut days: u64) -> (u64, usize) {
+    let mut year = 2000;
+    loop {
+        let length = if year % 4 == 0 { 366 } else { 365 };
+        if days < length {
+            break;
+        }
+        days -= length;
+        year += 1;
+    }
+    let mut lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if year % 4 == 0 {
+        lengths[1] = 29;
+    }
+    let mut month = 0;
+    while month < 11 && days >= lengths[month] {
+        days -= lengths[month];
+        month += 1;
+    }
+    (days + 1, month)
+}
+
 /// Целая часть квадратного корня.
 fn root(number: i32) -> i32 {
     let mut guess = number.max(1);
@@ -260,6 +285,11 @@ struct Desktop {
     wallpaper: Surface,
     /// Открыто ли меню «Пуск».
     menu_open: bool,
+    /// Кнопка выключения нажата один раз и ждёт подтверждения.
+    power_armed: bool,
+    /// Разница между временем по часам компьютера (секунды с 2000 года) и
+    /// временем работы системы; пока драйвер часов молчит, её нет.
+    clock_offset: Option<u64>,
     windows: [Option<Window>; WINDOWS],
     /// Показанные окна от нижнего к верхнему. Верхнее окно — активное.
     order: [usize; WINDOWS],
@@ -309,8 +339,15 @@ impl Desktop {
         Rect::new(menu.x + 20 + index as i32 * (MENU_CELL + 8), menu.y + 50, MENU_CELL, 112)
     }
 
+    /// Кнопка выключения в меню «Пуск».
+    fn power_button(&self) -> Rect {
+        let menu = self.menu();
+        Rect::new(menu.x + menu.width - 64, menu.y + 189, 44, 44)
+    }
+
     fn toggle_menu(&mut self) {
         self.menu_open = !self.menu_open;
+        self.power_armed = false;
         let menu = self.menu();
         self.compose(Rect::new(menu.x - 40, menu.y - 40, menu.width + 80, menu.height + 80).union(self.panel()));
     }
@@ -403,16 +440,28 @@ impl Desktop {
             self.back.round_fill(left + (TASK_STEP - 8) / 2 - 6, top + 39, 12, 3, 1, corner::ALL, if active { ACCENT } else { EDGE });
             left += TASK_STEP;
         }
+        // Часы: время и дата, а пока драйвер часов молчит — время работы.
+        let (mut first, mut second) = (Line::new(), Line::new());
         let seconds = time() / 100;
-        let mut clock = Line::new();
-        let _ = core::fmt::write(
-            &mut clock,
-            format_args!("Up {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60),
-        );
-        let width = UI.width(clock.as_str()) + 28;
-        let tray = bar.x + bar.width - 7 - width;
-        self.back.round_fill(tray, top, width, BUTTON, BUTTON_RADIUS, corner::ALL, PILL);
-        UI.draw(&self.back, tray + 14, top + 12, TEXT, clock.as_str());
+        match self.clock_offset {
+            Some(offset) => {
+                const MONTHS: [&str; 12] =
+                    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                let now = offset + seconds;
+                let (day, month) = date(now / 86400);
+                let _ = core::fmt::write(&mut first, format_args!("{:02}:{:02}", now / 3600 % 24, now / 60 % 60));
+                let _ = core::fmt::write(&mut second, format_args!("{} {}", day, MONTHS[month]));
+            }
+            None => {
+                let _ = core::fmt::write(&mut first, format_args!("{:02}:{:02}", seconds / 3600, seconds / 60 % 60));
+                let _ = core::fmt::write(&mut second, format_args!("uptime"));
+            }
+        }
+        let width = UI_BOLD.width(first.as_str()).max(UI.width(second.as_str())) + 28;
+        let right = bar.x + bar.width - 7;
+        self.back.round_fill(right - width, top, width, BUTTON, BUTTON_RADIUS, corner::ALL, PILL);
+        UI_BOLD.draw(&self.back, right - 14 - UI_BOLD.width(first.as_str()), top + 5, TEXT, first.as_str());
+        UI.draw(&self.back, right - 14 - UI.width(second.as_str()), top + 23, MUTED, second.as_str());
     }
 
     /// Меню «Пуск»: закреплённые программы и пользователь.
@@ -435,6 +484,19 @@ impl Desktop {
         self.back.fill(menu.x + 20, line, menu.width - 40, 1, EDGE);
         self.back.round_fill(menu.x + 20, line + 15, 36, 36, 18, corner::ALL, ACCENT);
         UI_BOLD.draw(&self.back, menu.x + 68, line + 24, TEXT, "User");
+        // Кнопка выключения: первый щелчок спрашивает, второй выключает.
+        let button = self.power_button();
+        let (ground, ink) = if self.power_armed { (ACCENT, INK) } else { (TILE, TEXT) };
+        self.back.round_fill(button.x, button.y, button.width, button.height, 12, corner::ALL, ground);
+        let (x, y) = (button.x + 13, button.y + 14);
+        self.back.round_fill(x, y, 18, 18, 9, corner::ALL, ink);
+        self.back.round_fill(x + 2, y + 2, 14, 14, 7, corner::ALL, ground);
+        self.back.fill(x + 5, y - 1, 8, 7, ground);
+        self.back.fill(x + 8, y - 3, 2, 10, ink);
+        if self.power_armed {
+            let question = "Click again to power off";
+            UI.draw(&self.back, button.x - 12 - UI.width(question), line + 24, TEXT, question);
+        }
     }
 
     /// Показать на экране содержимое окна или его части (место задано
@@ -631,6 +693,16 @@ impl Desktop {
     fn on_press(&mut self, x: i32, y: i32) {
         let bar = self.panel();
         let on_start = Rect::new(bar.x + 7, bar.y + 7, BUTTON, BUTTON).contains(x, y);
+        if self.menu_open && self.power_button().contains(x, y) {
+            if self.power_armed {
+                say!("powering off");
+                power_off(POWER);
+                say!("this computer cannot be powered off by the system");
+            }
+            self.power_armed = true;
+            self.compose(self.menu());
+            return;
+        }
         if self.menu_open {
             // Любой щелчок закрывает меню; щелчок по программе её запускает.
             let chosen = (0..APPS.len()).find(|&index| self.menu_cell(index).contains(x, y));
@@ -702,6 +774,8 @@ pub fn main() -> u64 {
         back,
         wallpaper,
         menu_open: false,
+        power_armed: false,
+        clock_offset: None,
         windows: [const { None }; WINDOWS],
         order: [TERMINAL; WINDOWS],
         shown: 1,
@@ -748,6 +822,17 @@ pub fn main() -> u64 {
             continue;
         }
 
+        if message.badge == screen::BADGE_CLOCK {
+            // Драйвер часов сообщил время: показываем его на панели задач.
+            if word & screen::TIME != 0 {
+                desktop.clock_offset = Some((word & 0xFFFF_FFFF).saturating_sub(time() / 100));
+                desktop.compose(desktop.panel());
+            }
+            if let Some(right) = message.right {
+                drop_right(right);
+            }
+            continue;
+        }
         if message.badge != screen::BADGE_INPUT {
             // Сообщения программ. По общему праву можно только попросить
             // окно; память окна и перерисовка принимаются по праву этого окна.

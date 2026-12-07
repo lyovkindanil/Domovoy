@@ -102,3 +102,39 @@ pub unsafe fn find_processors(rsdp: u64) -> Option<Processors> {
     }
     Some(processors)
 }
+
+/// Как выключить компьютер: в какой порт и какое значение записать.
+///
+/// Порт управления питанием описан в таблице FADT, а значение, означающее
+/// «выключено» (состояние S5), — в таблице DSDT, в объекте `_S5_`.
+///
+/// # Safety
+/// `rsdp` — адрес корневого указателя ACPI, полученный от прошивки, или 0.
+pub unsafe fn power_off(rsdp: u64) -> Option<(u16, u16)> {
+    const SLEEP_ENABLE: u16 = 1 << 13;
+    let fadt = find_table(rsdp, b"FACP")?;
+    let fadt_length = read::<u32>(fadt + 4) as u64;
+    let control = read::<u32>(fadt + 64);
+    let wide = if fadt_length >= 148 { read::<u64>(fadt + 140) } else { 0 };
+    let dsdt = if wide != 0 { wide } else { read::<u32>(fadt + 40) as u64 };
+    if control == 0 || control > 0xFFFF || dsdt == 0 || !signature(dsdt, b"DSDT") {
+        return None;
+    }
+    let length = read::<u32>(dsdt + 4) as usize;
+    let code = core::slice::from_raw_parts(phys_to_virt(dsdt) as *const u8, length);
+    // Объект выглядит так: имя `_S5_`, пакет (0x12), его длина, число
+    // элементов и первый элемент — нужное значение, иногда с приставкой 0x0A.
+    let name = code.windows(4).position(|bytes| bytes == b"_S5_")?;
+    let mut at = name + 4;
+    if *code.get(at)? != 0x12 {
+        return None;
+    }
+    at += 1;
+    at += 1 + (*code.get(at)? >> 6) as usize;
+    at += 1;
+    if *code.get(at)? == 0x0A {
+        at += 1;
+    }
+    let state = *code.get(at)? as u16 & 7;
+    Some((control as u16, state << 10 | SLEEP_ENABLE))
+}

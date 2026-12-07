@@ -37,6 +37,7 @@ pub mod program {
     pub const SHELL: u64 = 10;
     pub const NET: u64 = 11;
     pub const SCREEN: u64 = 12;
+    pub const CLOCK: u64 = 13;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -80,6 +81,7 @@ const SYS_POST: u64 = 28;
 const SYS_MEMORY_SIZE: u64 = 29;
 const SYS_RIGHT_DROP: u64 = 30;
 const SYS_RIGHT_CHECK: u64 = 31;
+const SYS_POWER_OFF: u64 = 32;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -181,6 +183,11 @@ pub fn derive_badged(right: u64, allowed: u64, badge: u64) -> Option<u64> {
 /// Отказаться от права: его номер освобождается.
 pub fn drop_right(right: u64) -> bool {
     syscall(SYS_RIGHT_DROP, right, 0, 0, 0).0 == 0
+}
+
+/// Выключить компьютер. Возвращается, только если это не удалось.
+pub fn power_off(power: u64) -> bool {
+    syscall(SYS_POWER_OFF, power, 0, 0, 0).0 == 0
 }
 
 /// Сколько страниц в участке общей памяти.
@@ -327,6 +334,8 @@ pub mod screen {
     pub const BADGE_INPUT: u64 = 1;
     /// Метка права обычных программ: по нему можно только попросить окно.
     pub const BADGE_CLIENT: u64 = 2;
+    /// Метка права драйвера часов: от него приходит текущее время.
+    pub const BADGE_CLOCK: u64 = 3;
     /// С этого числа начинаются метки окон. Вместе с номером окна программа
     /// получает право с такой меткой и дальше говорит о своём окне по нему:
     /// выдать себя за хозяина чужого окна она не может.
@@ -346,6 +355,9 @@ pub mod screen {
     /// Сразу за точками в памяти лежит заголовок окна.
     pub const SURFACE: u64 = 1 << 43;
     pub const TITLE_LENGTH: usize = 32;
+    /// От драйвера часов: текущее время, секунды с начала 2000 года в
+    /// младших 32 битах.
+    pub const TIME: u64 = 1 << 44;
 
     /// Что служба экрана пишет оболочке вместе с набранными символами:
     /// просьба запустить программу из меню «Пуск». Номер программы в

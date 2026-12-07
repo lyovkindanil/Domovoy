@@ -275,6 +275,12 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
         }
     }
 
+    kernel().power_off = unsafe { acpi::power_off(boot_info.acpi_rsdp) };
+    let _ = match kernel().power_off {
+        Some((port, _)) => writeln!(kernel().log, "[ok] power: ACPI power off through port {:#x}", port),
+        None => writeln!(kernel().log, "[--] power: no way to power off found in ACPI tables"),
+    };
+
     // Ядро запускает единственную программу — init — и отдаёт ей ИИ-шину,
     // право на все устройства и право запускать программы из файлов.
     // Всё остальное init запускает сам и сам раздаёт права.
@@ -283,6 +289,7 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
         Some(state::Right::DEVICES),
         Some(state::Right::LAUNCHER),
         Some(state::Right::SCREEN),
+        Some(state::Right::POWER),
     ];
     if kernel().spawn(state::PROGRAM_INIT, rights, true).is_none() {
         fail();
