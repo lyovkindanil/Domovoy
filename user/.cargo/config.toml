@@ -1,2 +1,7 @@
 [build]
 target = "x86_64-unknown-none"
+
+# Программы собираются без инструкций SSE, поэтому AES работает в чисто
+# программном варианте с постоянным временем выполнения.
+[target.x86_64-unknown-none]
+rustflags = ["--cfg", "aes_force_soft", "--cfg", "sha2_backend=\"soft\""]

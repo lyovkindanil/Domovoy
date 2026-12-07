@@ -30,6 +30,7 @@ pub mod program {
     pub const PCI: u64 = 6;
     pub const KEYBOARD: u64 = 7;
     pub const DISK: u64 = 8;
+    pub const FILES: u64 = 9;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -58,6 +59,8 @@ const SYS_PORT_WRITE: u64 = 13;
 const SYS_INTERRUPT_WAIT: u64 = 14;
 const SYS_DEVICE_MEMORY: u64 = 15;
 const SYS_MEMORY_ALLOCATE: u64 = 16;
+const SYS_MEMORY_CREATE: u64 = 17;
+const SYS_MEMORY_MAP: u64 = 18;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -66,6 +69,12 @@ pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
 /// Возвращает (RAX, RDX): код результата и значение.
 #[inline(always)]
 fn syscall(number: u64, a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    syscall6(number, a, b, c, d, NONE, NONE)
+}
+
+/// То же с двумя дополнительными аргументами в R8 и R9.
+#[inline(always)]
+fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64, u64) {
     let status: u64;
     let value: u64;
     unsafe {
@@ -76,6 +85,8 @@ fn syscall(number: u64, a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
             in("rsi") b,
             inlateout("rdx") c => value,
             in("r10") d,
+            in("r8") e,
+            in("r9") f,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
@@ -129,7 +140,12 @@ pub fn close(right: u64) -> bool {
 
 /// Запустить программу и передать ей до трёх прав (они станут её правами 0, 1 и 2).
 pub fn spawn(program: u64, rights: [u64; 3]) -> Option<u64> {
-    value(syscall(SYS_SPAWN, program, rights[0], rights[1], rights[2]))
+    spawn_with(program, [rights[0], rights[1], rights[2], NONE, NONE])
+}
+
+/// Запустить программу и передать ей до пяти прав (они станут её правами 0..4).
+pub fn spawn_with(program: u64, rights: [u64; 5]) -> Option<u64> {
+    value(syscall6(SYS_SPAWN, program, rights[0], rights[1], rights[2], rights[3], rights[4]))
 }
 
 /// Дождаться следующего события из ИИ-шины. Возвращает (вид события, номер задачи).
@@ -178,6 +194,17 @@ pub fn device_memory(devices: u64) -> Option<u64> {
 /// физический адрес; программе они видны по `DEVICE_MEMORY_BASE + адрес`.
 pub fn memory_allocate(memory: u64, pages: u64) -> Option<u64> {
     value(syscall(SYS_MEMORY_ALLOCATE, memory, pages, 0, 0))
+}
+
+/// Создать участок общей памяти из `pages` страниц. Право на него можно
+/// передать другим программам при запуске.
+pub fn memory_create(pages: u64) -> Option<u64> {
+    value(syscall(SYS_MEMORY_CREATE, pages, 0, 0, 0))
+}
+
+/// Отобразить участок общей памяти к себе. Возвращает его адрес.
+pub fn memory_map(memory: u64) -> Option<*mut u8> {
+    value(syscall(SYS_MEMORY_MAP, memory, 0, 0, 0)).map(|address| address as *mut u8)
 }
 
 /// Строка фиксированного размера для форматирования без кучи.

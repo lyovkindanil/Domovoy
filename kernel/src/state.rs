@@ -51,6 +51,14 @@ const SYSCALL_MEMORY_ALLOCATE: u64 = 16;
 /// `DEVICE_MEMORY_BASE + физический адрес`.
 const DEVICE_MEMORY_BASE: u64 = USER_BASE + (64 << 30);
 const MAX_DEVICE_MEMORY_PAGES: u64 = 64;
+const SYSCALL_MEMORY_CREATE: u64 = 17;
+const SYSCALL_MEMORY_MAP: u64 = 18;
+
+/// Общая память видна программе по адресу `SHARED_MEMORY_BASE + номер * шаг`.
+const SHARED_MEMORY_BASE: u64 = USER_BASE + (32 << 30);
+const SHARED_MEMORY_STEP: u64 = 1 << 24;
+const MAX_SHARED_PAGES: u64 = 16;
+const MAX_SHARED_MEMORIES: usize = 256;
 
 /// Значение «ошибка» в RAX: -1. Оно же — «нет права» в аргументах.
 const DENIED: u64 = u64::MAX;
@@ -78,7 +86,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 9] = [
+static PROGRAMS: [(&str, &[u8]); 10] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -88,6 +96,7 @@ static PROGRAMS: [(&str, &[u8]); 9] = [
     program!("pci"),
     program!("keyboard"),
     program!("disk"),
+    program!("files"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -108,6 +117,9 @@ enum Object {
     /// Возможность получать память с известным физическим адресом: в неё
     /// устройство читает и пишет само, минуя процессор.
     DeviceMemory,
+    /// Участок памяти, который могут видеть несколько программ сразу:
+    /// так они передают друг другу данные, не копируя их через ядро.
+    Memory { index: usize },
 }
 
 /// Право: объект и разрешённые действия с ним.
@@ -174,6 +186,8 @@ pub struct Kernel {
     pub kernel_address_space: u64,
     tasks: Vec<Task>,
     endpoints: Vec<Endpoint>,
+    /// Участки общей памяти: физический адрес и число страниц.
+    shared_memories: Vec<(u64, u64)>,
     events: VecDeque<u64>,
     /// Какая задача выполняется на каждом процессоре.
     current: [usize; MAX_CPUS],
@@ -231,6 +245,7 @@ pub fn init(log: Log) {
         kernel_address_space: arch::read_cr3(),
         tasks,
         endpoints: Vec::new(),
+        shared_memories: Vec::new(),
         events: VecDeque::new(),
         current: [0; MAX_CPUS],
         cpu: 0,
@@ -503,6 +518,8 @@ impl Kernel {
             SYSCALL_INTERRUPT_WAIT => self.syscall_interrupt_wait(trap),
             SYSCALL_DEVICE_MEMORY => self.syscall_device_memory(trap),
             SYSCALL_MEMORY_ALLOCATE => self.syscall_memory_allocate(trap),
+            SYSCALL_MEMORY_CREATE => self.syscall_memory_create(trap),
+            SYSCALL_MEMORY_MAP => self.syscall_memory_map(trap),
             _ => trap.rax = DENIED,
         }
     }
@@ -651,9 +668,9 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         }
-        // Передаваемые права копируются в таблицу новой задачи под номерами 0, 1, 2.
+        // Передаваемые права копируются в таблицу новой задачи под номерами 0..4.
         let mut rights = Vec::new();
-        for number in [trap.rsi, trap.rdx, trap.r10] {
+        for number in [trap.rsi, trap.rdx, trap.r10, trap.r8, trap.r9] {
             let right = self.tasks[self.current[self.cpu]].rights.get(number as usize).copied().flatten();
             if number != DENIED && right.is_none() {
                 trap.rax = DENIED;
@@ -801,6 +818,38 @@ impl Kernel {
             Some(physical)
         });
         Self::finish(trap, mapped);
+    }
+
+    /// Создать участок общей памяти. Право на него можно передать другим
+    /// программам при запуске; каждая отображает участок к себе сама.
+    fn syscall_memory_create(&mut self, trap: &mut TrapFrame) {
+        let pages = trap.rdi;
+        let mut number = None;
+        if (1..=MAX_SHARED_PAGES).contains(&pages) && self.shared_memories.len() < MAX_SHARED_MEMORIES {
+            if let Some(physical) = frames().allocate_contiguous(pages) {
+                unsafe { core::ptr::write_bytes(phys_to_virt(physical) as *mut u8, 0, (pages * FRAME_SIZE) as usize) };
+                self.shared_memories.push((physical, pages));
+                let object = Object::Memory { index: self.shared_memories.len() - 1 };
+                number = self.add_right(Right { object, allowed: RIGHT_SEND | RIGHT_RECEIVE });
+            }
+        }
+        Self::finish(trap, number);
+    }
+
+    /// Отобразить участок общей памяти в свою область. Возвращает его адрес.
+    fn syscall_memory_map(&mut self, trap: &mut TrapFrame) {
+        let Ok(Object::Memory { index }) = self.right(trap.rdi, RIGHT_RECEIVE) else {
+            trap.rax = DENIED;
+            return;
+        };
+        let (physical, pages) = self.shared_memories[index];
+        let space = self.tasks[self.current[self.cpu]].address_space;
+        let address = SHARED_MEMORY_BASE + index as u64 * SHARED_MEMORY_STEP;
+        let mapped = (0..pages).all(|page| unsafe {
+            let (place, frame) = (address + page * FRAME_SIZE, physical + page * FRAME_SIZE);
+            paging::user_frame(space, place) == Some(frame) || paging::map_user_frame(space, place, frame).is_some()
+        });
+        Self::finish(trap, mapped.then_some(address));
     }
 
     /// Дождаться прерывания от устройства. Возвращает, сколько их пришло.

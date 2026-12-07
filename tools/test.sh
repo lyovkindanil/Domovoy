@@ -62,8 +62,9 @@ expected=(
     "\[pci\] port outside the granted range: denied"
     "\[pci\] [0-9]* devices found"
     "\[keyboard\] line: domovoy"
-    "\[disk\] sector 0 read, label: DOMOVOY DISK"
-    "\[disk\] boot counter on disk is now [0-9]*, written and read back"
+    "\[disk\] virtio disk ready"
+    "\[files\] file boots: this is boot [0-9]* of this volume"
+    "\[files\] file note.txt: 900 bytes written and read back through encryption"
     "upper half: kernel moved to 0xffffffff80000000"
     "memory protection: kernel has"
     "timer: local APIC, clock measured at"
@@ -80,6 +81,12 @@ for line in "${expected[@]}"; do
         missing=1
     fi
 done
+
+# Текст файла не должен встречаться в образе диска: на диск идёт только шифртекст.
+if grep -aq "DOMOVOY SECRET NOTE" "$DISK"; then
+    echo "В образе диска найден незашифрованный текст файла." >&2
+    missing=1
+fi
 
 if [ "$booted" -eq 1 ] && [ "$missing" -eq 0 ]; then
     echo "Проверка пройдена: ядро загрузилось, самопроверка и драйверы работают."

@@ -4,9 +4,9 @@
 //! на память для обмена с ним. Диск сам читает запросы из этой памяти и сам
 //! кладёт туда ответы; драйвер только расставляет запросы в очередь.
 //!
-//! Пока драйвер опрашивает устройство, а не ждёт прерывания, и проверяет
-//! диск при запуске. Обслуживать другие программы он начнёт вместе с
-//! файловой системой.
+//! Драйвер обслуживает другую программу (файловую службу): она присылает
+//! по каналу номер сектора и действие, а сами данные лежат в общей с ней
+//! странице памяти. Пока драйвер опрашивает устройство, а не ждёт прерывания.
 #![no_std]
 #![no_main]
 
@@ -14,6 +14,12 @@ use domovoy_user::*;
 
 const PORTS: u64 = 0;
 const MEMORY: u64 = 1;
+const REQUESTS: u64 = 2;
+const REPLIES: u64 = 3;
+const BUFFER: u64 = 4;
+
+/// Старший бит запроса: записать сектор (иначе прочитать).
+const WRITE: u64 = 1 << 63;
 
 // Регистры устройства virtio (вариант с портами), считая от начала его портов.
 const GUEST_FEATURES: u64 = 0x04;
@@ -153,26 +159,18 @@ pub fn main() -> u64 {
     let sectors = disk.register_read(CAPACITY, 4) | disk.register_read(CAPACITY + 4, 4) << 32;
     say!("virtio disk ready: {} MiB, queue of {} requests", sectors / 2048, disk.queue_size);
 
-    // Проверка. В первом секторе образа лежит метка, во втором — счётчик
-    // загрузок: читаем его, увеличиваем, записываем и перечитываем с диска.
-    let mut sector = [0u8; SECTOR];
-    if !disk.transfer(0, &mut sector, false) {
-        return 1;
+    let Some(shared) = memory_map(BUFFER) else { return 1 };
+    let shared = unsafe { &mut *(shared as *mut [u8; SECTOR]) };
+    let mut served = 0u64;
+    // Запрос: номер сектора и действие. Ответ: 0 — успех, 1 — ошибка.
+    while let Some(request) = receive(REQUESTS) {
+        let sector = request & !WRITE;
+        let done = sector < sectors && disk.transfer(sector, shared, request & WRITE != 0);
+        if !send(REPLIES, if done { 0 } else { 1 }) {
+            break;
+        }
+        served += 1;
     }
-    let label = core::str::from_utf8(&sector[..12]).unwrap_or("?");
-    say!("sector 0 read, label: {}", label);
-    if label != "DOMOVOY DISK" {
-        return 1;
-    }
-    if !disk.transfer(1, &mut sector, false) {
-        return 1;
-    }
-    let boots = u64::from_le_bytes(sector[..8].try_into().unwrap_or([0; 8])) + 1;
-    sector[..8].copy_from_slice(&boots.to_le_bytes());
-    let mut check = [0u8; SECTOR];
-    if !disk.transfer(1, &mut sector, true) || !disk.transfer(1, &mut check, false) || check != sector {
-        return 1;
-    }
-    say!("boot counter on disk is now {}, written and read back", boots);
+    say!("request channel closed after {} requests, exiting", served);
     0
 }

@@ -67,9 +67,23 @@ pub fn main() -> u64 {
         if device & 0xFFFF_FFFF == VIRTIO_DISK && ports_base != 0 {
             let ports = device_ports(DEVICES, ports_base, VIRTIO_PORTS);
             let memory = device_memory(DEVICES);
-            let (Some(ports), Some(memory)) = (ports, memory) else { return 1 };
-            say!("virtio disk found, starting its driver with ports {:#x}-{:#x}", ports_base, ports_base + VIRTIO_PORTS - 1);
-            if spawn(program::DISK, [ports, memory, NONE]).is_none() {
+            // Файловая служба говорит с драйвером диска по двум каналам, а
+            // данные секторов передаёт через общую страницу памяти.
+            let (requests, replies, buffer) = (endpoint_create(), endpoint_create(), memory_create(1));
+            let (Some(ports), Some(memory), Some(requests), Some(replies), Some(buffer)) =
+                (ports, memory, requests, replies, buffer)
+            else {
+                return 1;
+            };
+            let disk = [Some(ports), Some(memory), derive(requests, rights::RECEIVE), derive(replies, rights::SEND), Some(buffer)];
+            let files = [derive(requests, rights::SEND), derive(replies, rights::RECEIVE), Some(buffer)];
+            if disk.iter().chain(files.iter()).any(|right| right.is_none()) {
+                return 1;
+            }
+            say!("virtio disk found, starting its driver and the file service");
+            if spawn_with(program::DISK, disk.map(|right| right.unwrap_or(NONE))).is_none()
+                || spawn(program::FILES, files.map(|right| right.unwrap_or(NONE))).is_none()
+            {
                 return 1;
             }
         }

@@ -12,3 +12,11 @@ panic = "abort"
 panic = "abort"
 opt-level = "s"
 strip = true
+
+[dependencies]
+# Криптография — единственное место, где используются сторонние библиотеки:
+# проверенные реализации надёжнее самодельных. Лицензии MIT/Apache-2.0.
+aes = { version = "0.8", default-features = false }
+xts-mode = { version = "0.5", default-features = false }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = { version = "0.10", default-features = false }
