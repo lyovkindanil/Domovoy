@@ -138,7 +138,7 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
         framebuffer.base = memory::phys_to_virt(framebuffer.base as u64) as *mut u32;
     }
 
-    let mut log = Log { console: boot_info.framebuffer.map(Console::new) };
+    let mut log = Log { console: boot_info.framebuffer.map(Console::new), tap: alloc::collections::VecDeque::new() };
     if let Some(console) = log.console.as_mut() {
         console.clear(console::BACKGROUND);
     }
@@ -206,6 +206,13 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
 
     log.pin_header();
     state::init(log);
+    kernel().screen = boot_info.framebuffer.map(|fb| state::Screen {
+        physical: memory::virt_to_phys(fb.base as u64),
+        width: fb.width as u64,
+        height: fb.height as u64,
+        stride: fb.stride as u64,
+        bgr: fb.bgr,
+    });
     let _ = writeln!(
         kernel().log,
         "[ok] upper half: kernel moved to {:#x}, {} addresses fixed",
@@ -271,8 +278,12 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
     // Ядро запускает единственную программу — init — и отдаёт ей ИИ-шину,
     // право на все устройства и право запускать программы из файлов.
     // Всё остальное init запускает сам и сам раздаёт права.
-    let rights =
-        alloc::vec![Some(state::Right::AI_BUS), Some(state::Right::DEVICES), Some(state::Right::LAUNCHER)];
+    let rights = alloc::vec![
+        Some(state::Right::AI_BUS),
+        Some(state::Right::DEVICES),
+        Some(state::Right::LAUNCHER),
+        Some(state::Right::SCREEN),
+    ];
     if kernel().spawn(state::PROGRAM_INIT, rights, true).is_none() {
         fail();
     }

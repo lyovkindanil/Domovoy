@@ -67,6 +67,24 @@ const SYSCALL_TIME: u64 = 23;
 const NOTE: u64 = 0xFFFF_FFFF_0000_0000;
 const NOTE_INTERRUPT: u64 = 1;
 const NOTE_TIMER: u64 = 2;
+const NOTE_LOG: u64 = 4;
+const SYSCALL_SCREEN_TAKE: u64 = 24;
+const SYSCALL_LOG_BIND: u64 = 25;
+const SYSCALL_LOG_READ: u64 = 26;
+
+/// Экран виден службе экрана с этого адреса.
+const SCREEN_BASE: u64 = USER_BASE + (128 << 30);
+
+/// Экран, который прошивка оставила ядру.
+#[derive(Clone, Copy)]
+pub struct Screen {
+    pub physical: u64,
+    pub width: u64,
+    pub height: u64,
+    /// Число точек в одной строке памяти (может быть больше ширины).
+    pub stride: u64,
+    pub bgr: bool,
+}
 
 /// Общая память видна программе по адресу `SHARED_MEMORY_BASE + номер * шаг`.
 const SHARED_MEMORY_BASE: u64 = USER_BASE + (32 << 30);
@@ -100,7 +118,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 12] = [
+static PROGRAMS: [(&str, &[u8]); 13] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -113,6 +131,7 @@ static PROGRAMS: [(&str, &[u8]); 12] = [
     program!("files"),
     program!("shell"),
     program!("net"),
+    program!("screen"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -138,6 +157,8 @@ enum Object {
     Memory { index: usize },
     /// Возможность запускать программы из файлов.
     Launcher,
+    /// Экран машины и журнал системы: право службы экрана.
+    Screen,
 }
 
 /// Право: объект и разрешённые действия с ним.
@@ -149,6 +170,7 @@ pub struct Right {
 
 impl Right {
     pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE };
+    pub const SCREEN: Right = Right { object: Object::Screen, allowed: RIGHT_SEND | RIGHT_RECEIVE };
     pub const LAUNCHER: Right = Right { object: Object::Launcher, allowed: RIGHT_SEND };
     pub const DEVICES: Right = Right { object: Object::Devices, allowed: RIGHT_MANAGE };
 }
@@ -240,6 +262,12 @@ pub struct Kernel {
     claimed_lines: [bool; DEVICE_LINES],
     /// В какой канал слать уведомление о прерывании линии (номер и поколение канала).
     line_endpoints: [Option<(usize, u32)>; DEVICE_LINES],
+    /// Экран; `None`, если его нет.
+    pub screen: Option<Screen>,
+    /// Канал, в который приходит уведомление о новых строках журнала, и
+    /// отправлено ли уже уведомление о непрочитанных.
+    log_endpoint: Option<(usize, u32)>,
+    log_announced: bool,
     pub port_accesses: u64,
     pub device_interrupts: u64,
     pub breakpoints: u64,
@@ -293,6 +321,9 @@ pub fn init(log: Log) {
         pending_interrupts: [0; DEVICE_LINES],
         claimed_lines: [false; DEVICE_LINES],
         line_endpoints: [None; DEVICE_LINES],
+        screen: None,
+        log_endpoint: None,
+        log_announced: false,
         port_accesses: 0,
         device_interrupts: 0,
         breakpoints: 0,
@@ -562,6 +593,9 @@ impl Kernel {
             SYSCALL_INTERRUPT_BIND => self.syscall_interrupt_bind(trap),
             SYSCALL_INTERRUPT_DONE => self.syscall_interrupt_done(trap),
             SYSCALL_TIMER => self.syscall_timer(trap),
+            SYSCALL_SCREEN_TAKE => self.syscall_screen_take(trap),
+            SYSCALL_LOG_BIND => self.syscall_log_bind(trap),
+            SYSCALL_LOG_READ => self.syscall_log_read(trap),
             SYSCALL_TIME => {
                 trap.rax = 0;
                 trap.rdx = self.ticks;
@@ -964,6 +998,78 @@ impl Kernel {
         } else {
             self.tasks[self.current[self.cpu]].state = TaskState::AwaitingInterrupt(line);
             self.schedule();
+        }
+    }
+
+    /// Отдать экран службе экрана: он отображается в её память, а ядро с
+    /// этого момента на экране не рисует (журнал идёт службе и в порт).
+    /// По указателю записываются ширина, высота, длина строки и порядок цветов.
+    fn syscall_screen_take(&mut self, trap: &mut TrapFrame) {
+        let space = self.tasks[self.current[self.cpu]].address_space;
+        let allowed = matches!(self.right(trap.rdi, RIGHT_SEND), Ok(Object::Screen))
+            && unsafe { paging::user_range_writable(space, trap.rsi, 32) };
+        let taken = self.screen.filter(|_| allowed).and_then(|screen| unsafe {
+            let bytes = screen.stride * screen.height * 4;
+            for offset in (0..bytes).step_by(FRAME_SIZE as usize) {
+                let frame = (screen.physical & !(FRAME_SIZE - 1)) + offset;
+                if paging::user_frame(space, SCREEN_BASE + offset) != Some(frame) {
+                    paging::map_user_frame(space, SCREEN_BASE + offset, frame)?;
+                }
+            }
+            let info = [screen.width, screen.height, screen.stride, screen.bgr as u64];
+            (trap.rsi as *mut [u64; 4]).write_unaligned(info);
+            Some(SCREEN_BASE + screen.physical % FRAME_SIZE)
+        });
+        if taken.is_some() {
+            self.log.console = None;
+        }
+        Self::finish(trap, taken);
+    }
+
+    /// Сообщать в канал о новых строках журнала.
+    fn syscall_log_bind(&mut self, trap: &mut TrapFrame) {
+        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::Screen));
+        let endpoint = match self.right(trap.rsi, RIGHT_RECEIVE) {
+            Ok(Object::Endpoint { index, generation }) if allowed => Some((index, generation)),
+            _ => None,
+        };
+        if endpoint.is_some() {
+            self.log_endpoint = endpoint;
+            self.log_announced = false;
+        }
+        Self::finish(trap, endpoint.map(|_| 0));
+    }
+
+    /// Забрать накопившийся журнал. Возвращает число записанных байт.
+    fn syscall_log_read(&mut self, trap: &mut TrapFrame) {
+        let (buffer, capacity) = (trap.rsi, trap.rdx.min(4096));
+        let space = self.tasks[self.current[self.cpu]].address_space;
+        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::Screen))
+            && unsafe { paging::user_range_writable(space, buffer, capacity) };
+        if !allowed {
+            trap.rax = DENIED;
+            return;
+        }
+        let count = (capacity as usize).min(self.log.tap.len());
+        for (index, byte) in self.log.tap.drain(..count).enumerate() {
+            unsafe { (buffer as *mut u8).add(index).write(byte) };
+        }
+        self.log_announced = !self.log.tap.is_empty();
+        trap.rax = 0;
+        trap.rdx = count as u64;
+    }
+
+    /// Если в журнале появилось новое, сообщить об этом службе экрана.
+    /// Вызывается на выходе из ядра.
+    pub fn announce_log(&mut self) {
+        if self.log_announced || self.log.tap.is_empty() {
+            return;
+        }
+        if let Some((endpoint, generation)) = self.log_endpoint {
+            if self.endpoints[endpoint].alive && self.endpoints[endpoint].generation == generation {
+                self.log_announced = true;
+                self.post_note(endpoint, NOTE_LOG);
+            }
         }
     }
 

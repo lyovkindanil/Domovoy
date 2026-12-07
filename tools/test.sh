@@ -79,6 +79,7 @@ expected=(
     "\[rogue\] send without a right: denied"
     "\[advisor\] oversized hint was rejected"
     "task 'init' exited with code 0"
+    "\[screen\] desktop ready"
     "\[pci\] port outside the granted range: denied"
     "\[pci\] [0-9]* devices found"
     "\[shell\]   hello ([0-9]* bytes)"

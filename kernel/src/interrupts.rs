@@ -557,5 +557,6 @@ extern "sysv64" fn domovoy_interrupt_dispatch(frame: *mut TrapFrame) -> *mut Tra
         }
     }
 
+    kernel.announce_log();
     kernel.current_frame()
 }

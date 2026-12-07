@@ -13,6 +13,8 @@ use core::fmt::{self, Write};
 pub const NONE: u64 = u64::MAX;
 
 /// Что разрешает право на канал.
+pub mod font;
+
 pub mod rights {
     pub const SEND: u64 = 1;
     pub const RECEIVE: u64 = 2;
@@ -33,6 +35,7 @@ pub mod program {
     pub const FILES: u64 = 9;
     pub const SHELL: u64 = 10;
     pub const NET: u64 = 11;
+    pub const SCREEN: u64 = 12;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -68,6 +71,9 @@ const SYS_INTERRUPT_BIND: u64 = 20;
 const SYS_INTERRUPT_DONE: u64 = 21;
 const SYS_TIMER: u64 = 22;
 const SYS_TIME: u64 = 23;
+const SYS_SCREEN_TAKE: u64 = 24;
+const SYS_LOG_BIND: u64 = 25;
+const SYS_LOG_READ: u64 = 26;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -233,6 +239,42 @@ pub mod note {
     pub const BASE: u64 = 0xFFFF_FFFF_0000_0000;
     pub const INTERRUPT: u64 = 1;
     pub const TIMER: u64 = 2;
+    /// В журнале системы появились новые строки (для службы экрана).
+    pub const LOG: u64 = 4;
+}
+
+/// Экран, отданный службе экрана.
+pub struct ScreenMemory {
+    pub pixels: *mut u32,
+    pub width: usize,
+    pub height: usize,
+    /// Число точек в одной строке памяти (может быть больше ширины).
+    pub stride: usize,
+    /// Порядок цветов в точке: синий, зелёный, красный (иначе наоборот).
+    pub bgr: bool,
+}
+
+/// Забрать экран у ядра. С этого момента на нём рисует только эта программа.
+pub fn screen_take(screen: u64) -> Option<ScreenMemory> {
+    let mut info = [0u64; 4];
+    let pixels = value(syscall(SYS_SCREEN_TAKE, screen, info.as_mut_ptr() as u64, 0, 0))? as *mut u32;
+    Some(ScreenMemory {
+        pixels,
+        width: info[0] as usize,
+        height: info[1] as usize,
+        stride: info[2] as usize,
+        bgr: info[3] != 0,
+    })
+}
+
+/// Получать в канал уведомления о новых строках журнала системы.
+pub fn log_bind(screen: u64, endpoint: u64) -> bool {
+    syscall(SYS_LOG_BIND, screen, endpoint, 0, 0).0 == 0
+}
+
+/// Забрать накопившийся журнал системы. Возвращает число прочитанных байт.
+pub fn log_read(screen: u64, buffer: &mut [u8]) -> usize {
+    value(syscall(SYS_LOG_READ, screen, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0)).unwrap_or(0) as usize
 }
 
 /// Направить прерывания устройства в канал: они будут приходить туда уведомлениями.

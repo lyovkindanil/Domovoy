@@ -375,6 +375,24 @@ pub unsafe fn read_user_u64(pml4: u64, virtual_address: u64) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
+/// Может ли приложение писать во весь диапазон адресов: ядро проверяет это
+/// перед тем, как записать результат по указателю, полученному от приложения.
+///
+/// # Safety
+/// `pml4` создан `new_user_space`.
+pub unsafe fn user_range_writable(pml4: u64, virtual_address: u64, length: u64) -> bool {
+    let Some(end) = virtual_address.checked_add(length) else { return false };
+    let mut page = virtual_address & !(FRAME_SIZE - 1);
+    while page < end {
+        match user_entry(pml4, page, false) {
+            Some(entry) if *entry & PRESENT != 0 && *entry & WRITABLE != 0 => {}
+            _ => return false,
+        }
+        page += FRAME_SIZE;
+    }
+    true
+}
+
 /// Принадлежит ли приложению весь диапазон адресов: ядро проверяет это перед
 /// тем, как читать по указателю, полученному от приложения.
 ///

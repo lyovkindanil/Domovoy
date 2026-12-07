@@ -14,6 +14,8 @@ const KEYS: u64 = 2;
 const LAUNCHER: u64 = 3;
 const NET: u64 = 4;
 const NET_REPLIES: u64 = 5;
+/// Служба экрана: ей оболочка сообщает каждый набранный символ.
+const SCREEN: u64 = 6;
 
 const NAME: usize = 48;
 
@@ -143,6 +145,7 @@ pub fn main() -> u64 {
     let mut line = [0u8; 96];
     let mut length = 0;
     while let Some(key) = receive(KEYS) {
+        send(SCREEN, key);
         match key as u8 {
             b'\n' => {
                 let text = core::str::from_utf8(&line[..length]).unwrap_or("").trim();

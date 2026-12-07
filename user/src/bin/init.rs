@@ -35,6 +35,18 @@ pub fn main() -> u64 {
         return 1;
     }
 
+    // Служба экрана забирает экран у ядра и рисует рабочий стол. В её канал
+    // приходят уведомления о журнале и символы, которые набирает пользователь.
+    const SCREEN: u64 = 3;
+    let Some(screen_inbox) = endpoint_create() else { return 1 };
+    let (Some(screen_in), Some(screen_out)) = (derive(screen_inbox, rights::RECEIVE), derive(screen_inbox, rights::SEND))
+    else {
+        return 1;
+    };
+    if spawn(program::SCREEN, [SCREEN, screen_in, NONE]).is_none() {
+        return 1;
+    }
+
     // Драйверы — обычные программы. Каждый получает только свои порты и свою
     // линию прерывания, выделенные из права на все устройства.
     const DEVICES: u64 = 1;
@@ -115,6 +127,7 @@ pub fn main() -> u64 {
                         LAUNCHER,
                         derive(net_inbox, rights::SEND).unwrap_or(NONE),
                         derive(net_replies, rights::RECEIVE).unwrap_or(NONE),
+                        screen_out,
                     ],
                 )
                 .is_some();
