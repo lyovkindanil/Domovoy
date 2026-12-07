@@ -11,7 +11,7 @@
 - ИИ, доступный на уровне ядра (Claude или локальные модели), сбой которого не влияет на систему;
 - встроенный VPN4Eva.
 
-Подробности — в [docs/architecture.md](docs/architecture.md).
+Подробности — в [docs/architecture.md](docs/architecture.md), план работ — в [docs/roadmap.md](docs/roadmap.md).
 
 ## Что уже работает
 
