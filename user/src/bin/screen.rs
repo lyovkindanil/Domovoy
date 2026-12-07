@@ -43,6 +43,9 @@ const TITLE_HEIGHT: i32 = 48;
 const RADIUS: i32 = 16;
 const WINDOWS: usize = 8;
 /// Так обозначается отсутствие окна.
+/// Меньше этого окно мышью не сделать.
+const MIN_WIDTH: i32 = 240;
+const MIN_HEIGHT: i32 = 120;
 const NO_WINDOW: usize = usize::MAX;
 /// Кнопки окон на панели задач: где начинаются и какой у них шаг.
 const TASKS_LEFT: i32 = 86;
@@ -227,6 +230,11 @@ struct Desktop {
     buttons: u64,
     /// Окно, которое сейчас тащат мышью, и место, за которое его держат.
     dragged: Option<(usize, i32, i32)>,
+    /// Окно, которое тянут за угол, и размер его содержимого, который
+    /// получится, если отпустить кнопку сейчас.
+    stretched: Option<(usize, i32, i32)>,
+    /// Расстояние от указателя до угла окна в начале такого движения.
+    stretch_hold: (i32, i32),
     /// Сколько окон открыто за всё время: из этого числа получается метка
     /// права очередного окна, и метки не повторяются.
     opened: u64,
@@ -360,6 +368,19 @@ impl Desktop {
                 SMALL.draw(&self.back, right - 38, middle - 8, ICON, Icon::Close);
             }
             self.back.blit_rounded(frame.x, frame.y + TITLE_HEIGHT, surface, RADIUS, corner::BOTTOM);
+            // Уголок, за который окно тянут, чтобы изменить размер.
+            let (right, bottom) = (frame.x + frame.width, frame.y + frame.height);
+            for step in 0..3 {
+                self.back.blend_fill(right - 8 - step * 4, bottom - 8, 2, 2, ICON, 150);
+                self.back.blend_fill(right - 8, bottom - 8 - step * 4, 2, 2, ICON, 150);
+            }
+        }
+        // Пока окно тянут за угол, показываем рамку будущего размера.
+        if let Some((index, width, height)) = self.stretched {
+            let (x, y, height) = (self.window(index).x, self.window(index).y, height + TITLE_HEIGHT);
+            for (x, y, width, height) in [(x, y, width, 2), (x, y + height - 2, width, 2), (x, y, 2, height), (x + width - 2, y, 2, height)] {
+                self.back.blend_fill(x, y, width, height, ACCENT, 200);
+            }
         }
 
         if self.menu_open {
@@ -709,8 +730,28 @@ impl Desktop {
                 say!("window {} placed at {}, {}", window.name(), window.x, window.y);
             }
         }
+        if buttons & 1 == 0 {
+            if let Some((index, width, height)) = self.stretched.take() {
+                // Кнопку отпустили: просим программу сменить размер окна.
+                if let Some(window) = self.windows[index].as_mut() {
+                    window.restore = None;
+                    post(window.events, screen::event::RESIZE | (height as u64) << 16 | width as u64);
+                }
+                self.compose(self.back.bounds());
+            }
+        }
         if pressed {
             self.on_press(x, y);
+        } else if let Some((index, ..)) = self.stretched {
+            let window = self.window(index);
+            let (width, height) = (
+                (x + self.stretch_hold.0 - window.x).clamp(MIN_WIDTH, self.width()),
+                (y + self.stretch_hold.1 - window.y - TITLE_HEIGHT).clamp(MIN_HEIGHT, self.height() - PANEL_HEIGHT - TITLE_HEIGHT),
+            );
+            if self.stretched != Some((index, width, height)) {
+                self.stretched = Some((index, width, height));
+                self.compose(self.back.bounds());
+            }
         } else if let Some((index, hold_x, hold_y)) = self.dragged {
             // Окно едет за указателем, но заголовок остаётся в пределах экрана.
             let (width, limit) = (self.window(index).size().0, self.height() - PANEL_HEIGHT - TITLE_HEIGHT);
@@ -786,7 +827,11 @@ impl Desktop {
         self.raise(index);
         let window = self.window(index);
         let frame = window.frame();
-        if y >= frame.y + TITLE_HEIGHT {
+        if x >= frame.x + frame.width - 18 && y >= frame.y + frame.height - 18 {
+            // Правый нижний угол: окно тянут, чтобы изменить размер.
+            self.stretched = Some((index, frame.width, frame.height - TITLE_HEIGHT));
+            self.stretch_hold = (frame.x + frame.width - x, frame.y + frame.height - y);
+        } else if y >= frame.y + TITLE_HEIGHT {
             // Щелчок внутри окна достаётся его программе.
             post(window.events, screen::event::CLICK | ((y - frame.y - TITLE_HEIGHT) as u64) << 16 | (x - frame.x) as u64);
         } else if x >= frame.x + frame.width - 52 {
@@ -828,6 +873,8 @@ pub fn main() -> u64 {
         pointer: (width as i32 / 2, height as i32 / 2),
         buttons: 0,
         dragged: None,
+        stretched: None,
+        stretch_hold: (0, 0),
         opened: 0,
     };
     desktop.compose(desktop.back.bounds());

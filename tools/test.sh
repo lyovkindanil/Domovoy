@@ -99,7 +99,15 @@ if wait_for "domovoy: boot ok" 240; then
     monitor "mouse_move -121 88" "mouse_move -121 88" "mouse_move -121 88" "mouse_move -121 88" \
         "mouse_move -121 88" "mouse_move -121 88" "mouse_move -121 88" "mouse_move -121 88" "mouse_button 1" "mouse_button 0"
     wait_for "window Terminal restored" 20 || true
-    monitor "mouse_move 64 -120" "mouse_move 64 -120" "mouse_move 64 -120"
+    # Размер окна мышью: тянем терминал за правый нижний угол и обратно.
+    monitor "mouse_move 120 -8" "mouse_move 120 -8" "mouse_move 120 -8" "mouse_move 120 -8" "mouse_move 120 -8" \
+        "mouse_move 120 -8" "mouse_move 120 -8" "mouse_move 120 -8" "mouse_move 120 -8" \
+        "mouse_button 1" "mouse_move -100 -50" "mouse_move -100 -50" "mouse_button 0"
+    wait_for "window Terminal resized to 986x524" 20 || true
+    monitor "mouse_button 1" "mouse_move 100 50" "mouse_move 100 50" "mouse_button 0"
+    sleep 2
+    monitor "mouse_move -111 -36" "mouse_move -111 -36" "mouse_move -111 -36" "mouse_move -111 -36" \
+        "mouse_move -111 -36" "mouse_move -111 -36" "mouse_move -111 -36" "mouse_move -111 -36"
     monitor "mouse_move -50 90" "mouse_move 0 90" "mouse_move 0 90" "mouse_move 0 90" "mouse_button 1" "mouse_button 0"
     wait_for "active window: About" 20 || true
     monitor "mouse_move 102 -107" "mouse_move 102 -107" "mouse_move 102 -107" "mouse_move 102 -107" \
@@ -189,6 +197,7 @@ expected=(
     "\[screen\] window Terminal resized to 1256x656"
     "\[screen\] window Terminal resized to 1186x624"
     "\[screen\] window Terminal minimized"
+    "\[screen\] window Terminal resized to 986x524"
     "\[screen\] time zone set to UTC+01:00"
     "\[screen\] time zone set to UTC+02:00"
     "\[screen\] clock shows 12 hours"
