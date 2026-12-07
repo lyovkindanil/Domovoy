@@ -12,7 +12,7 @@ use crate::gdt::{self, MAX_CPUS};
 use crate::interrupts::TrapFrame;
 use crate::loader;
 use crate::log::Log;
-use crate::memory::{frames, FRAME_SIZE};
+use crate::memory::{frames, phys_to_virt, FRAME_SIZE};
 use crate::paging::{self, USER_BASE};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -244,13 +244,6 @@ impl Kernel {
         self.tasks[self.current[self.cpu]].frame
     }
 
-    /// Перейти на собственные таблицы страниц ядра.
-    pub fn adopt_address_space(&mut self, pml4: u64) {
-        self.kernel_address_space = pml4;
-        self.tasks[0].address_space = pml4;
-        unsafe { arch::write_cr3(pml4) };
-    }
-
     /// Учесть ещё один процессор: завести для него задачу простоя.
     /// Возвращает номер процессора. Вызывается до запуска первой программы.
     pub fn add_processor(&mut self) -> Option<usize> {
@@ -296,7 +289,7 @@ impl Kernel {
             }
 
             // У каждой задачи свой стек ядра: на нём лежит её кадр прерывания.
-            let kernel_stack = frames().allocate_contiguous(KERNEL_STACK_FRAMES)?;
+            let kernel_stack = phys_to_virt(frames().allocate_contiguous(KERNEL_STACK_FRAMES)?);
             let kernel_stack_top = kernel_stack + KERNEL_STACK_FRAMES * FRAME_SIZE;
 
             // Готовим кадр так, будто задачу прервали перед её первой командой.

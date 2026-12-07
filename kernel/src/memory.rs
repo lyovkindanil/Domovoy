@@ -1,6 +1,37 @@
 //! Физическая память: разбор карты памяти UEFI и простейший выделитель кадров.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 pub const FRAME_SIZE: u64 = 4096;
+
+/// С этого адреса в верхней половине ядро видит всю физическую память подряд:
+/// физический адрес X доступен как `DIRECT_MAP_BASE + X`.
+pub const DIRECT_MAP_BASE: u64 = 0xFFFF_8000_0000_0000;
+
+/// Текущий сдвиг между физическими адресами и адресами, по которым ядро
+/// к ним обращается. Ноль в самом начале загрузки, пока действуют таблицы
+/// страниц прошивки, и `DIRECT_MAP_BASE` после переезда в верхнюю половину.
+static PHYSICAL_OFFSET: AtomicU64 = AtomicU64::new(0);
+
+/// Адрес, по которому ядро может обратиться к физической памяти.
+#[inline]
+pub fn phys_to_virt(physical: u64) -> u64 {
+    physical + PHYSICAL_OFFSET.load(Ordering::Relaxed)
+}
+
+/// Физический адрес памяти, к которой ядро обращалось по `address`.
+#[inline]
+pub fn virt_to_phys(address: u64) -> u64 {
+    address - PHYSICAL_OFFSET.load(Ordering::Relaxed)
+}
+
+/// Перейти на обращение к физической памяти через верхнюю половину адресов.
+/// `image_shift` — на сколько при этом сдвинулся сам образ ядра: карта памяти
+/// лежит внутри образа, и её адрес сдвигается вместе с ним.
+pub fn enter_direct_map(image_shift: u64) {
+    frames().map.rebase(image_shift);
+    PHYSICAL_OFFSET.store(DIRECT_MAP_BASE, Ordering::Relaxed);
+}
 
 /// Тип области «обычная свободная память» в карте UEFI.
 const CONVENTIONAL_MEMORY: u32 = 7;
@@ -36,6 +67,11 @@ pub struct MemoryMap {
 impl MemoryMap {
     pub fn new(base: *const u8, size: usize, descriptor_size: usize) -> Self {
         MemoryMap { base, size, descriptor_size }
+    }
+
+    /// Учесть, что буфер с картой теперь виден по другому адресу.
+    pub fn rebase(&mut self, shift: u64) {
+        self.base = self.base.wrapping_byte_add(shift as usize);
     }
 
     pub fn len(&self) -> usize {
@@ -150,7 +186,7 @@ impl FrameAllocator {
     pub fn allocate(&mut self) -> Option<u64> {
         if self.free_head != 0 {
             let frame = self.free_head;
-            self.free_head = unsafe { (frame as *const u64).read() };
+            self.free_head = unsafe { (phys_to_virt(frame) as *const u64).read() };
             self.allocated += 1;
             return Some(frame);
         }
@@ -188,7 +224,7 @@ impl FrameAllocator {
 
     /// Вернуть кадр, полученный от этого выделителя.
     pub fn free(&mut self, frame: u64) {
-        unsafe { (frame as *mut u64).write(self.free_head) };
+        unsafe { (phys_to_virt(frame) as *mut u64).write(self.free_head) };
         self.free_head = frame;
         self.allocated -= 1;
     }
@@ -196,7 +232,7 @@ impl FrameAllocator {
     /// Выдать кадр, заполненный нулями.
     pub fn allocate_zeroed(&mut self) -> Option<u64> {
         let frame = self.allocate()?;
-        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, FRAME_SIZE as usize) };
+        unsafe { core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, FRAME_SIZE as usize) };
         Some(frame)
     }
 

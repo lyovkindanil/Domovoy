@@ -10,7 +10,7 @@ use crate::acpi::Processors;
 use crate::arch;
 use crate::gdt;
 use crate::interrupts;
-use crate::memory::{frames, FRAME_SIZE};
+use crate::memory::{frames, phys_to_virt, FRAME_SIZE};
 use crate::paging;
 use crate::state::kernel;
 use core::arch::global_asm;
@@ -108,6 +108,8 @@ struct TrampolineData {
 /// Номер и запасной стек процессора, который запускается прямо сейчас.
 static STARTING_CPU: AtomicUsize = AtomicUsize::new(0);
 static STARTING_EMERGENCY_STACK: AtomicU64 = AtomicU64::new(0);
+/// Корневая таблица страниц ядра.
+static KERNEL_SPACE: AtomicU64 = AtomicU64::new(0);
 /// Сколько дополнительных процессоров дошли до кода ядра.
 static ONLINE: AtomicUsize = AtomicUsize::new(0);
 /// Разрешение дополнительным процессорам принимать прерывания и брать задачи.
@@ -117,6 +119,8 @@ static RELEASED: AtomicBool = AtomicBool::new(false);
 extern "sysv64" fn secondary_entry() -> ! {
     let cpu = STARTING_CPU.load(Ordering::Acquire);
     unsafe {
+        // Таблицы трамплина больше не нужны: переходим на общие таблицы ядра.
+        arch::write_cr3(KERNEL_SPACE.load(Ordering::Acquire));
         gdt::init(cpu, STARTING_EMERGENCY_STACK.load(Ordering::Acquire));
         interrupts::load_idt();
         interrupts::init_secondary();
@@ -150,11 +154,21 @@ pub unsafe fn start_processors(processors: &Processors, low_page_free: bool) -> 
     let pml4 = kernel().kernel_address_space;
     let start = &raw const domovoy_ap_start as u64;
     let length = &raw const domovoy_ap_end as u64 - start;
-    // Трамплин грузит CR3 в 32-битном режиме, поэтому таблицы должны лежать ниже 4 ГиБ.
-    if !low_page_free || pml4 > u32::MAX as u64 || length > FRAME_SIZE {
+    if !low_page_free || length > FRAME_SIZE {
         return 1;
     }
-    let data = (TRAMPOLINE + (&raw const domovoy_ap_data as u64 - start)) as *mut TrampolineData;
+    // Процессор просыпается по нижним адресам, где у ядра ничего нет, поэтому
+    // для запуска есть отдельные таблицы: ядро плюс одна страница трамплина,
+    // которую можно исполнять, но нельзя менять. Трамплин грузит их адрес
+    // в 32-битном режиме, так что он должен лежать ниже 4 ГиБ.
+    let Some(trampoline_space) = paging::trampoline_space(pml4, TRAMPOLINE) else { return 1 };
+    if trampoline_space > u32::MAX as u64 {
+        return 1;
+    }
+    KERNEL_SPACE.store(pml4, Ordering::Release);
+    // Сам первый процессор пишет в трамплин через общую карту памяти.
+    core::ptr::copy_nonoverlapping(start as *const u8, phys_to_virt(TRAMPOLINE) as *mut u8, length as usize);
+    let data = phys_to_virt(TRAMPOLINE + (&raw const domovoy_ap_data as u64 - start)) as *mut TrampolineData;
     let this_processor = interrupts::apic_id();
 
     for &apic_id in processors.apic_ids[..processors.count].iter().filter(|&&id| id != this_processor) {
@@ -164,29 +178,18 @@ pub unsafe fn start_processors(processors: &Processors, low_page_free: bool) -> 
             break;
         };
         let Some(cpu) = kernel().add_processor() else { break };
-
-        // Страница трамплина обычно закрыта для исполнения, как любые данные.
-        // На время запуска одного процессора она становится кодом.
-        if paging::set_kernel_page(pml4, TRAMPOLINE, true, false).is_none() {
-            kernel().remove_last_processor();
-            break;
-        }
-        arch::flush_address_translation();
-        core::ptr::copy_nonoverlapping(start as *const u8, TRAMPOLINE as *mut u8, length as usize);
         data.write(TrampolineData {
             cr0: arch::read_cr0() as u32,
             cr4: arch::read_cr4() as u32,
-            cr3: pml4 as u32,
+            cr3: trampoline_space as u32,
             reserved: 0,
             efer: arch::read_msr(0xC000_0080) & !(1 << 10), // без бита «режим уже активен»
-            stack: stack + STACK_FRAMES * FRAME_SIZE,
+            stack: phys_to_virt(stack) + STACK_FRAMES * FRAME_SIZE,
             entry: secondary_entry as *const () as u64,
         });
-        let _ = paging::set_kernel_page(pml4, TRAMPOLINE, false, true);
-        arch::flush_address_translation();
 
         STARTING_CPU.store(cpu, Ordering::Release);
-        STARTING_EMERGENCY_STACK.store(emergency_stack + STACK_FRAMES * FRAME_SIZE, Ordering::Release);
+        STARTING_EMERGENCY_STACK.store(phys_to_virt(emergency_stack) + STACK_FRAMES * FRAME_SIZE, Ordering::Release);
         interrupts::register_cpu(cpu, apic_id);
         let online_before = ONLINE.load(Ordering::Acquire);
 
@@ -209,7 +212,5 @@ pub unsafe fn start_processors(processors: &Processors, low_page_free: bool) -> 
             break;
         }
     }
-    let _ = paging::set_kernel_page(pml4, TRAMPOLINE, true, false);
-    arch::flush_address_translation();
     kernel().cpus
 }

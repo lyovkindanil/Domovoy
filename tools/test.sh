@@ -25,11 +25,12 @@ expected=(
     "\[rogue\] send without a right: denied"
     "\[advisor\] oversized hint was rejected"
     "task 'init' exited with code 0"
+    "upper half: kernel moved to 0xffffffff80000000"
     "memory protection: kernel has"
     "timer: local APIC, clock measured at"
     "processors: ${DOMOVOY_CPUS:-2} found in ACPI tables, ${DOMOVOY_CPUS:-2} online"
     "task 'injector' killed: tried to run data as code"
-    "task 'rogue' killed: page fault at 0x100000"
+    "task 'rogue' killed: page fault at 0xffff800000100000"
     "task 'ping' exited with code 0"
     "domovoy: boot ok"
 )

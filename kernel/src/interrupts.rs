@@ -325,7 +325,7 @@ unsafe fn init_timer() {
         return; // регистры доступны иначе; частота останется нулевой, загрузка остановится
     }
     arch::write_msr(APIC_BASE_MSR, base | APIC_ENABLED);
-    *(&raw mut APIC_BASE) = base & 0x000F_FFFF_FFFF_F000;
+    *(&raw mut APIC_BASE) = crate::memory::phys_to_virt(base & 0x000F_FFFF_FFFF_F000);
 
     // Линии PIC по умолчанию занимают векторы исключений процессора: переносим
     // их на 32..47 и закрываем все, чтобы случайный сигнал не выглядел ошибкой.

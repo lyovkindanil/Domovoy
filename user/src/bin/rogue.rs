@@ -15,7 +15,8 @@ pub fn main() -> u64 {
         counter = core::hint::black_box(counter.wrapping_add(step));
     }
 
-    say!("writing to kernel memory at 1 MiB, expect to be killed");
-    unsafe { (0x10_0000 as *mut u64).write_volatile(counter) };
+    // Адрес из верхней половины: там живёт ядро, приложению туда нельзя.
+    say!("writing to kernel memory, expect to be killed");
+    unsafe { (0xFFFF_8000_0010_0000u64 as *mut u64).write_volatile(counter) };
     1 // сюда управление попасть не должно
 }

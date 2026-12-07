@@ -58,10 +58,86 @@ pub extern "efiapi" fn efi_main(image: uefi::Handle, system_table: *mut uefi::Sy
 
     // С этого момента прошивка больше не участвует в работе системы.
     arch::disable_interrupts();
-    kernel_main(boot_info)
+    unsafe { enter_upper_half(boot_info) }
 }
 
-fn kernel_main(boot_info: uefi::BootInfo) -> ! {
+/// Всё, что код до переезда передаёт коду после него.
+struct Handoff {
+    boot_info: uefi::BootInfo,
+    space: paging::KernelSpace,
+    protection: paging::ImageProtection,
+    relocations: u64,
+}
+
+const BOOT_STACK_FRAMES: u64 = 16;
+
+/// Переехать в верхнюю половину адресов.
+///
+/// Прошивка кладёт ядро туда, где нашлось место, по небольшому адресу. Ядро
+/// строит собственные таблицы страниц, отображает себя на постоянный адрес
+/// в верхней половине, исправляет в себе все записанные адреса и прыгает
+/// туда на новый стек. Нижняя половина после этого целиком принадлежит
+/// приложениям.
+unsafe fn enter_upper_half(mut boot_info: uefi::BootInfo) -> ! {
+    memory::install(FrameAllocator::new(boot_info.memory_map));
+    let framebuffer_end =
+        boot_info.framebuffer.map(|fb| fb.base as u64 + (fb.stride * fb.height * 4) as u64).unwrap_or(0);
+    let physical_limit = boot_info.memory_map.physical_limit().max(framebuffer_end);
+    let image = &raw const __ImageBase as u64;
+    let shift = paging::KERNEL_IMAGE_BASE.wrapping_sub(image);
+
+    let Some(space) = paging::build_kernel_space(physical_limit) else { fail_before_log("no memory for page tables") };
+    let Some(protection) = paging::map_kernel_image(space.pml4, image) else {
+        fail_before_log("cannot map the kernel image")
+    };
+    arch::enable_memory_protection();
+    arch::write_cr3(space.pml4);
+    let Some(relocations) = paging::relocate_kernel_image(image, shift) else {
+        fail_before_log("cannot relocate the kernel image")
+    };
+    let Some(stack) = memory::frames().allocate_contiguous(BOOT_STACK_FRAMES) else {
+        fail_before_log("no memory for the boot stack")
+    };
+
+    memory::enter_direct_map(shift);
+    boot_info.memory_map.rebase(shift);
+    let stack_top = memory::phys_to_virt(stack) + BOOT_STACK_FRAMES * memory::FRAME_SIZE;
+    let handoff = ((stack_top - core::mem::size_of::<Handoff>() as u64) & !0xF) as *mut Handoff;
+    handoff.write(Handoff { boot_info, space, protection, relocations });
+    // Адрес функции мог быть получен ещё по нижним адресам: приводим к верхним.
+    let mut entry = kernel_main as *const () as u64;
+    if entry < paging::KERNEL_IMAGE_BASE {
+        entry = entry.wrapping_add(shift);
+    }
+    core::arch::asm!(
+        "mov rsp, {stack}",
+        "xor ebp, ebp",
+        "call {entry}",
+        "ud2",
+        stack = in(reg) handoff,
+        entry = in(reg) entry,
+        in("rdi") handoff,
+        options(noreturn)
+    )
+}
+
+/// Остановить загрузку, когда нет ещё ни экрана, ни состояния ядра.
+fn fail_before_log(reason: &str) -> ! {
+    let _ = writeln!(Serial, "domovoy: boot failed, {}", reason);
+    #[cfg(feature = "qemu-exit")]
+    arch::qemu_exit(0x11);
+    arch::halt_forever()
+}
+
+/// Основная часть загрузки: уже по верхним адресам и на собственном стеке.
+extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
+    let Handoff { mut boot_info, space, protection, relocations } = unsafe { handoff.read() };
+    unsafe { paging::drop_transient_map(&space) };
+    // Кадровый буфер — физическая память устройства; ядро видит её через общую карту.
+    if let Some(framebuffer) = boot_info.framebuffer.as_mut() {
+        framebuffer.base = memory::phys_to_virt(framebuffer.base as u64) as *mut u32;
+    }
+
     let mut log = Log { console: boot_info.framebuffer.map(Console::new) };
     if let Some(console) = log.console.as_mut() {
         console.clear(console::BACKGROUND);
@@ -97,16 +173,16 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
 
     // Проверяем выделитель кадров: берём несколько кадров и убеждаемся,
     // что в полученную память действительно можно писать.
-    let mut frames = FrameAllocator::new(boot_info.memory_map);
     let mut first = 0u64;
     let mut healthy = true;
+    let frames_before = memory::frames().allocated_frames();
     for index in 0..16u64 {
-        match frames.allocate() {
+        match memory::frames().allocate() {
             Some(address) => {
                 if index == 0 {
                     first = address;
                 }
-                let cell = address as *mut u64;
+                let cell = memory::phys_to_virt(address) as *mut u64;
                 let pattern = 0xD0D0_0000_0000_0000 | index;
                 unsafe {
                     cell.write_volatile(pattern);
@@ -120,39 +196,23 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
         let _ = writeln!(
             log,
             "[ok] frame allocator: {} frames allocated and verified, first at {:#x}",
-            frames.allocated_frames(),
+            memory::frames().allocated_frames() - frames_before,
             first
         );
     } else {
         let _ = writeln!(log, "[!!] frame allocator self-test failed");
-    }
-    let framebuffer_end = boot_info
-        .framebuffer
-        .map(|fb| fb.base as u64 + (fb.stride * fb.height * 4) as u64)
-        .unwrap_or(0);
-
-    if !healthy {
         fail_early(log);
     }
 
-    // Выделитель кадров и журнал становятся общими для всего ядра.
-    memory::install(frames);
     log.pin_header();
     state::init(log);
-
-    // Запасной стек для двойной ошибки, собственные сегменты и таблица прерываний.
-    let Some(emergency_stack) = memory::frames().allocate_contiguous(4) else { fail() };
-    unsafe {
-        gdt::init(0, emergency_stack + 4 * memory::FRAME_SIZE);
-    }
-
-    let physical_limit = boot_info.memory_map.physical_limit().max(framebuffer_end);
-    let Some((pml4, gibibytes)) = (unsafe { paging::build_kernel_space(physical_limit) }) else { fail() };
-    let image_base = &raw const __ImageBase as u64;
-    let Some(protection) = (unsafe { paging::protect_kernel_image(pml4, image_base) }) else { fail() };
-    unsafe { arch::enable_memory_protection() };
-    kernel().adopt_address_space(pml4);
-    let _ = writeln!(kernel().log, "[ok] paging: own page tables, {} GiB mapped for the kernel only", gibibytes);
+    let _ = writeln!(
+        kernel().log,
+        "[ok] upper half: kernel moved to {:#x}, {} addresses fixed",
+        paging::KERNEL_IMAGE_BASE,
+        relocations
+    );
+    let _ = writeln!(kernel().log, "[ok] paging: {} GiB of memory visible to the kernel only", space.gibibytes);
     let _ = writeln!(
         kernel().log,
         "[ok] memory protection: kernel has {} code pages (no write), {} read-only, {} data (no execute)",
@@ -161,7 +221,10 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
         protection.data_pages
     );
 
+    // Запасной стек для двойной ошибки, собственные сегменты и таблица прерываний.
+    let Some(emergency_stack) = memory::frames().allocate_contiguous(4) else { fail() };
     unsafe {
+        gdt::init(0, memory::phys_to_virt(emergency_stack) + 4 * memory::FRAME_SIZE);
         interrupts::init();
         core::arch::asm!("int3"); // проверяем, что исключения доходят до обработчика
     }

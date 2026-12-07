@@ -4,6 +4,7 @@
 //! MADT, список контроллеров прерываний, в котором перечислены процессоры.
 
 use crate::gdt::MAX_CPUS;
+use crate::memory::phys_to_virt;
 
 /// Процессоры, найденные в таблицах.
 pub struct Processors {
@@ -15,11 +16,11 @@ pub struct Processors {
 }
 
 unsafe fn read<T: Copy>(address: u64) -> T {
-    (address as *const T).read_unaligned()
+    (phys_to_virt(address) as *const T).read_unaligned()
 }
 
 unsafe fn signature(address: u64, expected: &[u8]) -> bool {
-    core::slice::from_raw_parts(address as *const u8, expected.len()) == expected
+    core::slice::from_raw_parts(phys_to_virt(address) as *const u8, expected.len()) == expected
 }
 
 /// Найти таблицу с заданной подписью через корневой указатель ACPI.
