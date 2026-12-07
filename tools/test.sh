@@ -132,6 +132,8 @@ expected=(
     "\[advisor\] oversized hint was rejected"
     "task 'init' exited with code 0"
     "\[screen\] desktop ready"
+    "\[terminal\] ready, [0-9]* columns"
+    "\[screen\] window Terminal opened"
     "\[keyboard\] ready, waiting for keys and mouse"
     "\[shell\] started about from disk"
     "\[screen\] window About opened, 360x196"

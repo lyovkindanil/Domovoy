@@ -51,7 +51,13 @@ pub fn main() -> u64 {
     let [Some(screen_in), Some(input_out), Some(windows), Some(keys_out), Some(keys_in)] = rights else { return 1 };
     // Право выключить компьютер достаётся службе экрана: кнопка в меню «Пуск».
     const POWER: u64 = 4;
-    if spawn_all(program::SCREEN, &[SCREEN, screen_in, keys_out, POWER]).is_none() {
+    // Терминал — отдельная программа: окно просит у службы экрана, читает
+    // журнал системы и передаёт набранное оболочке.
+    const LOG: u64 = 5;
+    let Some(system_windows) = derive_badged(screen_inbox, rights::SEND, screen::BADGE_SYSTEM) else { return 1 };
+    if spawn_all(program::SCREEN, &[SCREEN, screen_in, keys_out, POWER]).is_none()
+        || spawn(program::TERMINAL, [system_windows, LOG, keys_out]).is_none()
+    {
         return 1;
     }
 

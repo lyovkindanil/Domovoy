@@ -290,6 +290,7 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
         Some(state::Right::LAUNCHER),
         Some(state::Right::SCREEN),
         Some(state::Right::POWER),
+        Some(state::Right::LOG),
     ];
     if kernel().spawn(state::PROGRAM_INIT, rights, true).is_none() {
         fail();

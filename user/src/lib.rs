@@ -38,6 +38,7 @@ pub mod program {
     pub const NET: u64 = 11;
     pub const SCREEN: u64 = 12;
     pub const CLOCK: u64 = 13;
+    pub const TERMINAL: u64 = 14;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -334,6 +335,8 @@ pub mod screen {
     pub const BADGE_INPUT: u64 = 1;
     /// Метка права обычных программ: по нему можно только попросить окно.
     pub const BADGE_CLIENT: u64 = 2;
+    /// Метка права системных программ (терминал): их окна нельзя закрыть.
+    pub const BADGE_SYSTEM: u64 = 4;
     /// Метка права драйвера часов: от него приходит текущее время.
     pub const BADGE_CLOCK: u64 = 3;
     /// С этого числа начинаются метки окон. Вместе с номером окна программа
@@ -345,7 +348,9 @@ pub mod screen {
     /// вертикали в битах 16–31 (оба со знаком, вниз — плюс), кнопки в 32–34.
     /// Слова без признаков от драйвера — набранные символы.
     pub const POINTER: u64 = 1 << 40;
-    /// Программа перерисовала своё окно. Отправляется по праву окна.
+    /// Программа перерисовала своё окно. Отправляется по праву окна. Если
+    /// изменилась только полоса строк, её начало в битах 0–15 и высота в
+    /// битах 16–31; нулевая высота означает всё окно.
     pub const DAMAGE: u64 = 1 << 41;
     /// Программа просит окно. С сообщением приходит право писать в канал
     /// программы: туда придёт право окна и затем события окна.
@@ -368,7 +373,8 @@ pub mod screen {
 
     /// Что служба экрана пишет в канал программы.
     pub mod event {
-        /// Окно заведено; с сообщением приходит право окна.
+        /// Окно заведено; с сообщением приходит право окна. Ширина экрана
+        /// в битах 0–15, высота в битах 16–31.
         pub const OPENED: u64 = 1 << 40;
         /// Окно завести нельзя: их слишком много.
         pub const REFUSED: u64 = 1 << 41;
@@ -390,27 +396,56 @@ pub mod screen {
         link: u64,
     }
 
-    impl Window {
-        /// Попросить у службы экрана окно с таким заголовком и размером.
-        pub fn open(screen: u64, title: &str, width: usize, height: usize) -> Option<Window> {
+    /// Окно, которое служба экрана согласилась завести, но у которого ещё
+    /// нет размера и содержимого.
+    pub struct Request {
+        pub events: u64,
+        link: u64,
+        /// Размер экрана: по нему программа может выбрать размер окна.
+        pub screen_width: usize,
+        pub screen_height: usize,
+    }
+
+    impl Request {
+        /// Попросить у службы экрана окно.
+        pub fn new(screen: u64) -> Option<Request> {
             let events = endpoint_create()?;
             let reply_to = derive(events, rights::SEND)?;
             let asked = send_right(screen, OPEN, reply_to);
             drop_right(reply_to);
             let reply = if asked { receive_message(events)? } else { return None };
             let link = reply.right.filter(|_| reply.word & event::OPENED != 0)?;
+            let (screen_width, screen_height) = ((reply.word & 0xFFFF) as usize, (reply.word >> 16 & 0xFFFF) as usize);
+            Some(Request { events, link, screen_width, screen_height })
+        }
+
+        /// Задать заголовок и размер окна и показать его.
+        pub fn create(self, title: &str, width: usize, height: usize) -> Option<Window> {
             let bytes = width * height * 4;
             let memory = memory_create(((bytes + TITLE_LENGTH + 4095) / 4096) as u64)?;
             let pixels = memory_map(memory)?;
             let title = &title.as_bytes()[..title.len().min(TITLE_LENGTH - 1)];
             unsafe { core::ptr::copy_nonoverlapping(title.as_ptr(), pixels.add(bytes), title.len()) };
-            let shown = send_right(link, SURFACE | (height as u64) << 16 | width as u64, memory);
-            shown.then_some(Window { surface: Surface::new(pixels as *mut u32, width, height), events, link })
+            let shown = send_right(self.link, SURFACE | (height as u64) << 16 | width as u64, memory);
+            let surface = Surface::new(pixels as *mut u32, width, height);
+            shown.then_some(Window { surface, events: self.events, link: self.link })
+        }
+    }
+
+    impl Window {
+        /// Попросить у службы экрана окно с таким заголовком и размером.
+        pub fn open(screen: u64, title: &str, width: usize, height: usize) -> Option<Window> {
+            Request::new(screen)?.create(title, width, height)
         }
 
         /// Сообщить, что содержимое окна изменилось и его пора показать.
         pub fn show(&self) -> bool {
             send(self.link, DAMAGE)
+        }
+
+        /// То же, если изменилась только полоса строк окна.
+        pub fn show_rows(&self, top: i32, height: i32) -> bool {
+            send(self.link, DAMAGE | (height.clamp(0, 0xFFFF) as u64) << 16 | top.clamp(0, 0xFFFF) as u64)
         }
     }
 }
@@ -440,13 +475,13 @@ pub fn screen_take(screen: u64) -> Option<ScreenMemory> {
 }
 
 /// Получать в канал уведомления о новых строках журнала системы.
-pub fn log_bind(screen: u64, endpoint: u64) -> bool {
-    syscall(SYS_LOG_BIND, screen, endpoint, 0, 0).0 == 0
+pub fn log_bind(log: u64, endpoint: u64) -> bool {
+    syscall(SYS_LOG_BIND, log, endpoint, 0, 0).0 == 0
 }
 
 /// Забрать накопившийся журнал системы. Возвращает число прочитанных байт.
-pub fn log_read(screen: u64, buffer: &mut [u8]) -> usize {
-    value(syscall(SYS_LOG_READ, screen, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0)).unwrap_or(0) as usize
+pub fn log_read(log: u64, buffer: &mut [u8]) -> usize {
+    value(syscall(SYS_LOG_READ, log, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0)).unwrap_or(0) as usize
 }
 
 /// Направить прерывания устройства в канал: они будут приходить туда уведомлениями.

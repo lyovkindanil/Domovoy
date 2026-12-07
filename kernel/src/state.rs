@@ -126,7 +126,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 14] = [
+static PROGRAMS: [(&str, &[u8]); 15] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -141,6 +141,7 @@ static PROGRAMS: [(&str, &[u8]); 14] = [
     program!("net"),
     program!("screen"),
     program!("clock"),
+    program!("terminal"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -166,10 +167,12 @@ enum Object {
     Memory { index: usize },
     /// Возможность запускать программы из файлов.
     Launcher,
-    /// Экран машины и журнал системы: право службы экрана.
+    /// Экран машины: право службы экрана.
     Screen,
     /// Возможность выключить компьютер.
     Power,
+    /// Журнал системы: право читать его и узнавать о новых строках.
+    Log,
 }
 
 /// Право: объект и разрешённые действия с ним.
@@ -184,6 +187,7 @@ pub struct Right {
 
 impl Right {
     pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
+    pub const LOG: Right = Right { object: Object::Log, allowed: RIGHT_RECEIVE, badge: 0 };
     pub const POWER: Right = Right { object: Object::Power, allowed: RIGHT_SEND, badge: 0 };
     pub const SCREEN: Right = Right { object: Object::Screen, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
     pub const LAUNCHER: Right = Right { object: Object::Launcher, allowed: RIGHT_SEND, badge: 0 };
@@ -617,6 +621,10 @@ impl Kernel {
                     let name = &self.tasks[self.current[self.cpu]].name;
                     let _ = writeln!(self.log, "[kernel] power off requested by '{}'", name);
                     crate::arch::port_write(port, 2, value as u32);
+                    // Питание отключается не мгновенно: даём машине время.
+                    for _ in 0..100 {
+                        interrupts::pit_wait(10_000);
+                    }
                 }
                 trap.rax = DENIED;
             }
@@ -1221,7 +1229,7 @@ impl Kernel {
 
     /// Сообщать в канал о новых строках журнала.
     fn syscall_log_bind(&mut self, trap: &mut TrapFrame) {
-        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::Screen));
+        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::Log));
         let endpoint = match self.right(trap.rsi, RIGHT_RECEIVE) {
             Ok(Object::Endpoint { index, generation }) if allowed => Some((index, generation)),
             _ => None,
@@ -1237,7 +1245,7 @@ impl Kernel {
     fn syscall_log_read(&mut self, trap: &mut TrapFrame) {
         let (buffer, capacity) = (trap.rsi, trap.rdx.min(4096));
         let space = self.tasks[self.current[self.cpu]].address_space;
-        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::Screen))
+        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::Log))
             && unsafe { paging::user_range_writable(space, buffer, capacity) };
         if !allowed {
             trap.rax = DENIED;
