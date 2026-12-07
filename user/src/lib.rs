@@ -27,6 +27,8 @@ pub mod program {
     pub const PONG: u64 = 3;
     pub const ROGUE: u64 = 4;
     pub const INJECTOR: u64 = 5;
+    pub const PCI: u64 = 6;
+    pub const KEYBOARD: u64 = 7;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -48,6 +50,11 @@ const SYS_CLOSE: u64 = 6;
 const SYS_SPAWN: u64 = 7;
 const SYS_EVENTS: u64 = 8;
 const SYS_HINT: u64 = 9;
+const SYS_DEVICE_PORTS: u64 = 10;
+const SYS_DEVICE_INTERRUPT: u64 = 11;
+const SYS_PORT_READ: u64 = 12;
+const SYS_PORT_WRITE: u64 = 13;
+const SYS_INTERRUPT_WAIT: u64 = 14;
 
 /// Системный вызов: номер в RAX, аргументы в RDI, RSI, RDX, R10.
 /// Возвращает (RAX, RDX): код результата и значение.
@@ -128,6 +135,31 @@ pub fn next_event(bus: u64) -> Option<(u64, u64)> {
 /// Ядро вправе отклонить подсказку.
 pub fn hint_boost(bus: u64, task: u64, ticks: u64) -> bool {
     syscall(SYS_HINT, bus, task, ticks, 0).0 == 0
+}
+
+/// Выделить из права на все устройства право на `count` портов начиная с `first`.
+pub fn device_ports(devices: u64, first: u64, count: u64) -> Option<u64> {
+    value(syscall(SYS_DEVICE_PORTS, devices, first, count, 0))
+}
+
+/// Выделить из права на все устройства право на линию прерывания.
+pub fn device_interrupt(devices: u64, line: u64) -> Option<u64> {
+    value(syscall(SYS_DEVICE_INTERRUPT, devices, line, 0, 0))
+}
+
+/// Прочитать порт ввода-вывода шириной 1, 2 или 4 байта.
+pub fn port_read(ports: u64, port: u64, width: u64) -> Option<u64> {
+    value(syscall(SYS_PORT_READ, ports, port, width, 0))
+}
+
+/// Записать в порт ввода-вывода значение шириной 1, 2 или 4 байта.
+pub fn port_write(ports: u64, port: u64, width: u64, data: u64) -> bool {
+    syscall(SYS_PORT_WRITE, ports, port, width, data).0 == 0
+}
+
+/// Дождаться прерывания от устройства. Возвращает, сколько их накопилось.
+pub fn interrupt_wait(interrupt: u64) -> Option<u64> {
+    value(syscall(SYS_INTERRUPT_WAIT, interrupt, 0, 0, 0))
 }
 
 /// Строка фиксированного размера для форматирования без кучи.

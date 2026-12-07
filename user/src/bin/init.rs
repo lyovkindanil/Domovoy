@@ -35,6 +35,23 @@ pub fn main() -> u64 {
         return 1;
     }
 
+    // Драйверы — обычные программы. Каждый получает только свои порты и свою
+    // линию прерывания, выделенные из права на все устройства.
+    const DEVICES: u64 = 1;
+    let pci_ports = device_ports(DEVICES, 0xCF8, 8);
+    let keyboard_ports = device_ports(DEVICES, 0x60, 5);
+    let keyboard_line = device_interrupt(DEVICES, 1);
+    let (Some(pci_ports), Some(keyboard_ports), Some(keyboard_line)) = (pci_ports, keyboard_ports, keyboard_line)
+    else {
+        return 1;
+    };
+    say!("starting drivers: pci and keyboard, each with its own ports only");
+    if spawn(program::PCI, [pci_ports, NONE, NONE]).is_none()
+        || spawn(program::KEYBOARD, [keyboard_ports, keyboard_line, NONE]).is_none()
+    {
+        return 1;
+    }
+
     // Ждём, пока ping закончит, и отзываем все права на каналы разом.
     if receive(done).is_none() {
         return 1;

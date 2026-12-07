@@ -9,7 +9,7 @@
 use crate::arch;
 use crate::console;
 use crate::gdt::{self, MAX_CPUS};
-use crate::interrupts::TrapFrame;
+use crate::interrupts::{self, TrapFrame, DEVICE_LINES};
 use crate::loader;
 use crate::log::Log;
 use crate::memory::{frames, phys_to_virt, FRAME_SIZE};
@@ -39,6 +39,11 @@ const SYSCALL_CLOSE: u64 = 6;
 const SYSCALL_SPAWN: u64 = 7;
 const SYSCALL_EVENTS: u64 = 8;
 const SYSCALL_HINT: u64 = 9;
+const SYSCALL_DEVICE_PORTS: u64 = 10;
+const SYSCALL_DEVICE_INTERRUPT: u64 = 11;
+const SYSCALL_PORT_READ: u64 = 12;
+const SYSCALL_PORT_WRITE: u64 = 13;
+const SYSCALL_INTERRUPT_WAIT: u64 = 14;
 
 /// Значение «ошибка» в RAX: -1. Оно же — «нет права» в аргументах.
 const DENIED: u64 = u64::MAX;
@@ -66,13 +71,15 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 6] = [
+static PROGRAMS: [(&str, &[u8]); 8] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
     program!("pong"),
     program!("rogue"),
     program!("injector"),
+    program!("pci"),
+    program!("keyboard"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -83,6 +90,13 @@ enum Object {
     Endpoint { index: usize, generation: u32 },
     /// ИИ-шина: события ядра и подсказки ему.
     AiBus,
+    /// Все устройства машины: из этого права выделяются права на отдельные
+    /// порты и линии прерываний. Ядро выдаёт его только init.
+    Devices,
+    /// Диапазон портов ввода-вывода, включая оба конца.
+    IoPorts { first: u16, last: u16 },
+    /// Линия прерывания устройства.
+    Interrupt { line: u8 },
 }
 
 /// Право: объект и разрешённые действия с ним.
@@ -94,6 +108,7 @@ pub struct Right {
 
 impl Right {
     pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE };
+    pub const DEVICES: Right = Right { object: Object::Devices, allowed: RIGHT_MANAGE };
 }
 
 struct Endpoint {
@@ -111,6 +126,8 @@ enum TaskState {
     Receiving(usize),
     /// Ждёт события из ИИ-шины.
     AwaitingEvent,
+    /// Драйвер ждёт прерывания от своего устройства.
+    AwaitingInterrupt(usize),
     Dead,
 }
 
@@ -169,6 +186,12 @@ pub struct Kernel {
     pub hints_accepted: u64,
     pub hints_rejected: u64,
     pub boosted_picks: u64,
+    /// Прерывания устройств, пришедшие, пока драйвер был занят.
+    pending_interrupts: [u64; DEVICE_LINES],
+    /// Какие линии уже отданы драйверам: у линии один владелец.
+    claimed_lines: [bool; DEVICE_LINES],
+    pub port_accesses: u64,
+    pub device_interrupts: u64,
     pub breakpoints: u64,
     pub unexpected_interrupts: u64,
     /// Все задачи завершились или ждут: самопроверку можно подводить.
@@ -216,6 +239,10 @@ pub fn init(log: Log) {
         hints_accepted: 0,
         hints_rejected: 0,
         boosted_picks: 0,
+        pending_interrupts: [0; DEVICE_LINES],
+        claimed_lines: [false; DEVICE_LINES],
+        port_accesses: 0,
+        device_interrupts: 0,
         breakpoints: 0,
         unexpected_interrupts: 0,
         settled: false,
@@ -407,7 +434,7 @@ impl Kernel {
                     }
                     Refusal::Revoked
                 }
-                Object::AiBus => return Ok(right.object),
+                _ => return Ok(right.object),
             },
             _ => Refusal::NoRight,
         };
@@ -425,7 +452,7 @@ impl Kernel {
     fn endpoint(&mut self, number: u64, needed: u8) -> Option<usize> {
         match self.right(number, needed) {
             Ok(Object::Endpoint { index, .. }) => Some(index),
-            Ok(Object::AiBus) => {
+            Ok(_) => {
                 self.rights_denied += 1;
                 None
             }
@@ -459,6 +486,10 @@ impl Kernel {
             SYSCALL_SPAWN => self.syscall_spawn(trap),
             SYSCALL_EVENTS => self.syscall_events(trap),
             SYSCALL_HINT => self.syscall_hint(trap),
+            SYSCALL_DEVICE_PORTS => self.syscall_device_ports(trap),
+            SYSCALL_DEVICE_INTERRUPT => self.syscall_device_interrupt(trap),
+            SYSCALL_PORT_READ | SYSCALL_PORT_WRITE => self.syscall_port(trap),
+            SYSCALL_INTERRUPT_WAIT => self.syscall_interrupt_wait(trap),
             _ => trap.rax = DENIED,
         }
     }
@@ -661,6 +692,103 @@ impl Kernel {
         } else {
             self.hints_rejected += 1;
             trap.rax = DENIED;
+        }
+    }
+
+    fn finish(trap: &mut TrapFrame, result: Option<u64>) {
+        match result {
+            Some(value) => {
+                trap.rax = 0;
+                trap.rdx = value;
+            }
+            None => trap.rax = DENIED,
+        }
+    }
+
+    /// Выделить из права на все устройства право на диапазон портов.
+    fn syscall_device_ports(&mut self, trap: &mut TrapFrame) {
+        let (first, count) = (trap.rsi, trap.rdx);
+        let granted = matches!(self.right(trap.rdi, RIGHT_MANAGE), Ok(Object::Devices))
+            && count > 0
+            && first.checked_add(count).is_some_and(|end| end <= 0x1_0000);
+        let right = Right {
+            object: Object::IoPorts { first: first as u16, last: (first + count - 1) as u16 },
+            allowed: RIGHT_SEND | RIGHT_RECEIVE,
+        };
+        Self::finish(trap, if granted { self.add_right(right) } else { None });
+    }
+
+    /// Выделить право на линию прерывания. У линии может быть один владелец.
+    fn syscall_device_interrupt(&mut self, trap: &mut TrapFrame) {
+        let line = trap.rsi as usize;
+        let granted = matches!(self.right(trap.rdi, RIGHT_MANAGE), Ok(Object::Devices))
+            && trap.rsi < DEVICE_LINES as u64
+            && !self.claimed_lines[line]
+            && interrupts::open_device_line(line);
+        let mut number = None;
+        if granted {
+            number = self.add_right(Right { object: Object::Interrupt { line: line as u8 }, allowed: RIGHT_RECEIVE });
+            self.claimed_lines[line] = number.is_some();
+        }
+        Self::finish(trap, number);
+    }
+
+    /// Чтение или запись порта ввода-вывода от имени драйвера. Драйвер не
+    /// обращается к оборудованию сам: ядро проверяет, что порт входит в
+    /// выданный ему диапазон.
+    fn syscall_port(&mut self, trap: &mut TrapFrame) {
+        let writing = trap.rax == SYSCALL_PORT_WRITE;
+        let (port, width) = (trap.rsi, trap.rdx);
+        let needed = if writing { RIGHT_SEND } else { RIGHT_RECEIVE };
+        let Ok(Object::IoPorts { first, last }) = self.right(trap.rdi, needed) else {
+            trap.rax = DENIED;
+            return;
+        };
+        let inside = matches!(width, 1 | 2 | 4) && port >= first as u64 && port + width - 1 <= last as u64;
+        if !inside {
+            self.rights_denied += 1;
+            self.publish(EVENT_ACCESS_DENIED, self.current[self.cpu]);
+            trap.rax = DENIED;
+            return;
+        }
+        self.port_accesses += 1;
+        trap.rax = 0;
+        if writing {
+            arch::port_write(port as u16, width, trap.r10 as u32);
+        } else {
+            trap.rdx = arch::port_read(port as u16, width) as u64;
+        }
+    }
+
+    /// Дождаться прерывания от устройства. Возвращает, сколько их пришло.
+    fn syscall_interrupt_wait(&mut self, trap: &mut TrapFrame) {
+        let Ok(Object::Interrupt { line }) = self.right(trap.rdi, RIGHT_RECEIVE) else {
+            trap.rax = DENIED;
+            return;
+        };
+        let line = line as usize;
+        if self.pending_interrupts[line] > 0 {
+            trap.rax = 0;
+            trap.rdx = self.pending_interrupts[line];
+            self.pending_interrupts[line] = 0;
+        } else {
+            self.tasks[self.current[self.cpu]].state = TaskState::AwaitingInterrupt(line);
+            self.schedule();
+        }
+    }
+
+    /// Устройство подало сигнал: будим его драйвер или запоминаем сигнал.
+    pub fn on_device_interrupt(&mut self, line: usize) {
+        self.device_interrupts += 1;
+        match self.tasks.iter_mut().find(|task| task.state == TaskState::AwaitingInterrupt(line)) {
+            Some(driver) => {
+                let waiting = unsafe { &mut *driver.frame };
+                waiting.rax = 0;
+                waiting.rdx = 1;
+                driver.state = TaskState::Ready;
+                self.schedule(); // драйвер получает процессор сразу
+            }
+            None => self.pending_interrupts[line] += 1,
         }
     }
 }

@@ -401,6 +401,70 @@ pub fn send_processor_command(apic_id: u32, command: u32) {
     }
 }
 
+/// Сколько линий прерываний устройств обслуживает ядро.
+pub const DEVICE_LINES: usize = 24;
+/// Линия N приходит процессору как вектор `VECTOR_DEVICE_BASE + N`.
+const VECTOR_DEVICE_BASE: u64 = 48;
+
+/// Контроллер прерываний устройств (IOAPIC) и исключения в его подключении.
+static mut IO_APIC_BASE: u64 = 0;
+static mut LINE_OVERRIDES: [crate::acpi::LineOverride; 16] =
+    [crate::acpi::LineOverride { line: 0, input: 0, flags: 0 }; 16];
+static mut LINE_OVERRIDE_COUNT: usize = 0;
+
+unsafe fn io_apic_write(register: u32, value: u32) {
+    let base = *(&raw const IO_APIC_BASE);
+    (base as *mut u32).write_volatile(register);
+    ((base + 0x10) as *mut u32).write_volatile(value);
+}
+
+/// Подготовить доставку прерываний устройств: все линии пока закрыты,
+/// каждая открывается, когда её получает драйвер.
+///
+/// # Safety
+/// Вызывается один раз при загрузке, после `init`.
+pub unsafe fn init_device_interrupts(machine: &crate::acpi::Processors) -> bool {
+    if machine.io_apic == 0 {
+        return false;
+    }
+    *(&raw mut IO_APIC_BASE) = crate::memory::phys_to_virt(machine.io_apic);
+    *(&raw mut LINE_OVERRIDES) = machine.overrides;
+    *(&raw mut LINE_OVERRIDE_COUNT) = machine.override_count;
+    for input in 0..DEVICE_LINES as u32 {
+        io_apic_write(0x10 + input * 2, 1 << 16); // закрыта
+        io_apic_write(0x11 + input * 2, 0);
+    }
+    true
+}
+
+/// Открыть линию прерывания устройства и направить её на первый процессор.
+pub fn open_device_line(line: usize) -> bool {
+    unsafe {
+        if *(&raw const IO_APIC_BASE) == 0 || line >= DEVICE_LINES {
+            return false;
+        }
+        let table: &[crate::acpi::LineOverride; 16] = &*(&raw const LINE_OVERRIDES);
+        let overrides = &table[..*(&raw const LINE_OVERRIDE_COUNT)];
+        let (input, flags) = overrides
+            .iter()
+            .find(|entry| entry.line as usize == line)
+            .map_or((line as u32, 0), |entry| (entry.input, entry.flags));
+        if input >= DEVICE_LINES as u32 {
+            return false;
+        }
+        let mut low = (VECTOR_DEVICE_BASE + line as u64) as u32;
+        if flags & 0x3 == 0x3 {
+            low |= 1 << 13; // активный уровень — низкий
+        }
+        if (flags >> 2) & 0x3 == 0x3 {
+            low |= 1 << 15; // срабатывание по уровню
+        }
+        io_apic_write(0x11 + input * 2, (*(&raw const CPU_APIC_IDS))[0] << 24);
+        io_apic_write(0x10 + input * 2, low);
+    }
+    true
+}
+
 fn exception_name(vector: u64) -> &'static str {
     match vector {
         0 => "division error",
@@ -454,6 +518,10 @@ extern "sysv64" fn domovoy_interrupt_dispatch(frame: *mut TrapFrame) -> *mut Tra
             #[cfg(feature = "qemu-exit")]
             arch::qemu_exit(0x11);
             arch::halt_forever();
+        }
+        vector if (VECTOR_DEVICE_BASE..VECTOR_DEVICE_BASE + DEVICE_LINES as u64).contains(&vector) => {
+            apic_write(APIC_EOI, 0);
+            kernel.on_device_interrupt((vector - VECTOR_DEVICE_BASE) as usize);
         }
         _ => {
             kernel.unexpected_interrupts += 1;

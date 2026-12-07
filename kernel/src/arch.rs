@@ -131,3 +131,27 @@ pub fn read_cr4() -> u64 {
 pub fn flush_address_translation() {
     unsafe { write_cr3(read_cr3()) };
 }
+
+/// Прочитать из порта ввода-вывода значение шириной 1, 2 или 4 байта.
+pub fn port_read(port: u16, width: u64) -> u32 {
+    let value: u32;
+    unsafe {
+        match width {
+            1 => asm!("in al, dx", "movzx eax, al", in("dx") port, out("eax") value, options(nomem, nostack)),
+            2 => asm!("in ax, dx", "movzx eax, ax", in("dx") port, out("eax") value, options(nomem, nostack)),
+            _ => asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack)),
+        }
+    }
+    value
+}
+
+/// Записать в порт ввода-вывода значение шириной 1, 2 или 4 байта.
+pub fn port_write(port: u16, width: u64, value: u32) {
+    unsafe {
+        match width {
+            1 => asm!("out dx, al", in("dx") port, in("eax") value, options(nomem, nostack)),
+            2 => asm!("out dx, ax", in("dx") port, in("eax") value, options(nomem, nostack)),
+            _ => asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack)),
+        }
+    }
+}

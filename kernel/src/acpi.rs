@@ -13,6 +13,20 @@ pub struct Processors {
     pub count: usize,
     /// Сколько процессоров описано всего (может быть больше `MAX_CPUS`).
     pub described: usize,
+    /// Физический адрес контроллера прерываний устройств (IOAPIC) или 0.
+    pub io_apic: u64,
+    /// Исключения из правила «линия N приходит на вход N контроллера».
+    pub overrides: [LineOverride; 16],
+    pub override_count: usize,
+}
+
+/// Линия прерывания, подключённая к контроллеру не по умолчанию.
+#[derive(Clone, Copy)]
+pub struct LineOverride {
+    pub line: u8,
+    pub input: u32,
+    /// Полярность и способ срабатывания, как в таблице ACPI.
+    pub flags: u16,
 }
 
 unsafe fn read<T: Copy>(address: u64) -> T {
@@ -50,10 +64,19 @@ unsafe fn find_table(rsdp: u64, name: &[u8; 4]) -> Option<u64> {
 /// `rsdp` — адрес корневого указателя ACPI, полученный от прошивки, или 0.
 pub unsafe fn find_processors(rsdp: u64) -> Option<Processors> {
     const LOCAL_APIC: u8 = 0;
+    const IO_APIC: u8 = 1;
+    const SOURCE_OVERRIDE: u8 = 2;
     const ENABLED: u32 = 1;
     let madt = find_table(rsdp, b"APIC")?;
     let end = madt + read::<u32>(madt + 4) as u64;
-    let mut processors = Processors { apic_ids: [0; MAX_CPUS], count: 0, described: 0 };
+    let mut processors = Processors {
+        apic_ids: [0; MAX_CPUS],
+        count: 0,
+        described: 0,
+        io_apic: 0,
+        overrides: [LineOverride { line: 0, input: 0, flags: 0 }; 16],
+        override_count: 0,
+    };
     let mut record = madt + 44;
     while record + 2 <= end {
         let (kind, length): (u8, u8) = (read(record), read(record + 1));
@@ -66,6 +89,14 @@ pub unsafe fn find_processors(rsdp: u64) -> Option<Processors> {
                 processors.apic_ids[processors.count] = read::<u8>(record + 3) as u32;
                 processors.count += 1;
             }
+        }
+        if kind == IO_APIC && length >= 12 && processors.io_apic == 0 && read::<u32>(record + 8) == 0 {
+            processors.io_apic = read::<u32>(record + 4) as u64;
+        }
+        if kind == SOURCE_OVERRIDE && length >= 10 && processors.override_count < processors.overrides.len() {
+            processors.overrides[processors.override_count] =
+                LineOverride { line: read(record + 3), input: read(record + 4), flags: read(record + 8) };
+            processors.override_count += 1;
         }
         record += length as u64;
     }

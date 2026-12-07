@@ -7,17 +7,51 @@ build_kernel --features qemu-exit
 LOG="$BUILD/serial.log"
 rm -f "$LOG"
 
-status=0
-timeout 120 qemu-system-x86_64 "${QEMU_ARGS[@]}" \
-    -display none -serial "file:$LOG" \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 || status=$?
+MONITOR="$BUILD/monitor.sock"
+rm -f "$MONITOR"
+qemu-system-x86_64 "${QEMU_ARGS[@]}" \
+    -display none -serial "file:$LOG" -monitor "unix:$MONITOR,server,nowait" \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 &
+QEMU=$!
+
+# Ждать, пока в журнале появится строка; отказ, если QEMU завершился или вышло время.
+wait_for() {
+    for _ in $(seq "$2"); do
+        grep -aq "$1" "$LOG" 2>/dev/null && return 0
+        kill -0 "$QEMU" 2>/dev/null || return 1
+        sleep 0.5
+    done
+    return 1
+}
+# Отправить команды монитору QEMU.
+monitor() {
+    python3 - "$MONITOR" "$@" <<'PYTHON'
+import socket, sys, time
+link = socket.socket(socket.AF_UNIX)
+link.connect(sys.argv[1])
+time.sleep(0.3)
+for command in sys.argv[2:]:
+    link.send((command + "\n").encode())
+    time.sleep(0.2)
+PYTHON
+}
+
+# Сначала самопроверка при загрузке, затем настоящие нажатия клавиш:
+# драйвер клавиатуры должен собрать из них строку.
+booted=0
+if wait_for "domovoy: boot ok" 240; then
+    booted=1
+    monitor "sendkey d" "sendkey o" "sendkey m" "sendkey o" "sendkey v" "sendkey o" "sendkey y" "sendkey ret"
+    wait_for "\[keyboard\] line: domovoy" 40 || true
+fi
+monitor "quit" 2>/dev/null || true
+wait "$QEMU" 2>/dev/null || true
 
 echo "--- журнал ядра ---"
 cat "$LOG" 2>/dev/null || true
 echo "-------------------"
 
-# Ядро пишет 0x10 в порт завершения, QEMU превращает это в код (0x10 << 1) | 1 = 33.
-# Кроме итоговой строки проверяем ключевые события самопроверки.
+# Кроме итоговой строки проверяем ключевые события самопроверки и работу драйверов.
 expected=(
     "loader: init loaded from its ELF image"
     "\[ping\] request 3, reply 6"
@@ -25,6 +59,9 @@ expected=(
     "\[rogue\] send without a right: denied"
     "\[advisor\] oversized hint was rejected"
     "task 'init' exited with code 0"
+    "\[pci\] port outside the granted range: denied"
+    "\[pci\] [0-9]* devices found"
+    "\[keyboard\] line: domovoy"
     "upper half: kernel moved to 0xffffffff80000000"
     "memory protection: kernel has"
     "timer: local APIC, clock measured at"
@@ -42,9 +79,9 @@ for line in "${expected[@]}"; do
     fi
 done
 
-if [ "$status" -eq 33 ] && [ "$missing" -eq 0 ]; then
-    echo "Проверка пройдена: ядро загрузилось, задачи и обмен сообщениями работают."
+if [ "$booted" -eq 1 ] && [ "$missing" -eq 0 ]; then
+    echo "Проверка пройдена: ядро загрузилось, самопроверка и драйверы работают."
 else
-    echo "Проверка не пройдена (код QEMU: $status)." >&2
+    echo "Проверка не пройдена." >&2
     exit 1
 fi

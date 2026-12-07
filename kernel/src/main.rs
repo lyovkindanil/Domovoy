@@ -248,6 +248,7 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
     match unsafe { acpi::find_processors(boot_info.acpi_rsdp) } {
         Some(processors) => {
             let online = unsafe { smp::start_processors(&processors, trampoline_free) };
+            let devices = unsafe { interrupts::init_device_interrupts(&processors) };
             let _ = writeln!(
                 kernel().log,
                 "[{}] processors: {} found in ACPI tables, {} online",
@@ -255,15 +256,22 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
                 processors.described,
                 online
             );
+            let _ = writeln!(
+                kernel().log,
+                "[{}] device interrupts: {}",
+                if devices { "ok" } else { "--" },
+                if devices { "controller found, every line closed until a driver takes it" } else { "no controller" }
+            );
         }
         None => {
             let _ = writeln!(kernel().log, "[--] processors: no ACPI tables, staying on one");
         }
     }
 
-    // Ядро запускает единственную программу — init — и отдаёт ей ИИ-шину.
+    // Ядро запускает единственную программу — init — и отдаёт ей ИИ-шину
+    // и право на все устройства.
     // Всё остальное init запускает сам и сам раздаёт права.
-    let rights = alloc::vec![Some(state::Right::AI_BUS)];
+    let rights = alloc::vec![Some(state::Right::AI_BUS), Some(state::Right::DEVICES)];
     if kernel().spawn(state::PROGRAM_INIT, rights, true).is_none() {
         fail();
     }
@@ -322,13 +330,14 @@ fn heap_self_test() -> bool {
 fn report() {
     let kernel = kernel();
     let checks = [
-        kernel.messages_delivered == 7 && kernel.clean_exits == 3 && kernel.failed_exits == 0,
-        kernel.rights_denied == 2,
+        kernel.messages_delivered == 7 && kernel.clean_exits == 4 && kernel.failed_exits == 0,
+        kernel.rights_denied == 3,
         kernel.endpoints_closed == 3 && kernel.revoked_uses > 0,
         kernel.tasks_killed == 2,
         // Отбирать процессор приходится, только если задач больше, чем процессоров.
         kernel.preemptions > 0 || kernel.cpus > 2,
         kernel.cpus == 1 || kernel.runs_on_cpu[..kernel.cpus].iter().filter(|&&runs| runs > 0).count() > 1,
+        kernel.port_accesses > 0,
         kernel.hints_accepted == 4 && kernel.hints_rejected == 1 && kernel.events_dropped > 0,
     ];
     let mark = |passed: bool| if passed { "ok" } else { "!!" };
@@ -370,6 +379,13 @@ fn report() {
         let _ = write!(log, "{} {} times on cpu {}", if cpu == 0 { "" } else { "," }, runs, cpu);
     }
     let _ = writeln!(log);
+    let _ = writeln!(
+        log,
+        "[{}] drivers: {} port accesses checked, {} device interrupts so far",
+        mark(checks[7]),
+        kernel.port_accesses,
+        kernel.device_interrupts
+    );
     if kernel.unexpected_interrupts > 0 {
         let _ = writeln!(log, "[--] {} unexpected interrupts ignored", kernel.unexpected_interrupts);
     }
@@ -385,8 +401,11 @@ fn report() {
     }
     log.style(2, console::TEXT);
 
+    // При успехе система продолжает работать: проверка ещё будет нажимать клавиши.
     #[cfg(feature = "qemu-exit")]
-    arch::qemu_exit(if healthy { 0x10 } else { 0x11 });
+    if !healthy {
+        arch::qemu_exit(0x11);
+    }
 }
 
 /// Остановить загрузку до появления общего состояния ядра.
