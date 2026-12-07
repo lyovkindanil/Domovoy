@@ -78,6 +78,13 @@ dependencies = [
 name = "domovoy-user"
 version = "0.0.1"
 dependencies = [
+ "domovoy-volume",
+]
+
+[[package]]
+name = "domovoy-volume"
+version = "0.0.1"
+dependencies = [
  "aes",
  "pbkdf2",
  "sha2",

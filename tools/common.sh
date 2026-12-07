@@ -26,13 +26,16 @@ find_ovmf() {
 }
 
 # Образ диска для виртуальной машины. Создаётся пустым один раз и переживает
-# перезапуски: при первой загрузке файловая служба создаёт на нём шифрованный том.
+# перезапуски. Шифрованный том на нём создаёт программа установки файлов.
 make_disk() {
     DISK="$BUILD/disk.img"
     if [ ! -f "$DISK" ]; then
         mkdir -p "$BUILD"
         truncate -s 16M "$DISK"
     fi
+    # Программы, которых нет в образе ядра: они лежат на диске файлами.
+    (cd "$ROOT/tools/install" && cargo run --quiet --release -- \
+        "$DISK" "hello=$ROOT/user/target/x86_64-unknown-none/release/hello")
 }
 
 # build_kernel [дополнительные аргументы cargo]

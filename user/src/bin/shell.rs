@@ -1,0 +1,134 @@
+//! shell — командная оболочка, первая версия.
+//!
+//! Читает символы от драйвера клавиатуры, собирает из них строку и по
+//! нажатию Enter выполняет команду. С файлами работает через файловую
+//! службу, программы запускает с диска.
+#![no_std]
+#![no_main]
+
+use domovoy_user::*;
+
+const FILES: u64 = 0;
+const BUFFER: u64 = 1;
+const KEYS: u64 = 2;
+const LAUNCHER: u64 = 3;
+
+const NAME: usize = 48;
+
+struct Shell {
+    shared: &'static mut [u8],
+}
+
+impl Shell {
+    /// Положить имя файла в общую память и отправить запрос службе.
+    fn request(&mut self, action: u64, argument: u64, name: &str) -> Option<u64> {
+        if name.is_empty() || name.len() > NAME {
+            return None;
+        }
+        self.shared[..NAME].fill(0);
+        self.shared[..name.len()].copy_from_slice(name.as_bytes());
+        self.ask(action, argument)
+    }
+
+    fn ask(&mut self, action: u64, argument: u64) -> Option<u64> {
+        if !send(FILES, action << 56 | argument) {
+            return None;
+        }
+        receive(FILES).filter(|&reply| reply != files::FAILED)
+    }
+
+    fn list(&mut self) {
+        let mut count = 0;
+        for index in 0.. {
+            match self.ask(files::ENTRY, index) {
+                Some(files::EMPTY) => {}
+                Some(size) => {
+                    let length = self.shared[..NAME].iter().position(|&byte| byte == 0).unwrap_or(NAME);
+                    say!("  {} ({} bytes)", core::str::from_utf8(&self.shared[..length]).unwrap_or("?"), size);
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        say!("{} files", count);
+    }
+
+    fn show(&mut self, name: &str) {
+        match self.request(files::READ, 0, name) {
+            Some(size) => {
+                // Показываем начало файла, если это текст.
+                let shown = (size as usize).min(72);
+                match core::str::from_utf8(&self.shared[files::DATA..files::DATA + shown]) {
+                    Ok(text) => say!("{}: {}", name, text.trim_end()),
+                    Err(_) => say!("{}: {} bytes, not text", name, size),
+                }
+            }
+            None => say!("no such file: {}", name),
+        }
+    }
+
+    fn save(&mut self, name: &str, text: &str) {
+        self.shared[files::DATA..files::DATA + text.len()].copy_from_slice(text.as_bytes());
+        match self.request(files::WRITE, text.len() as u64, name) {
+            Some(_) => say!("saved {} ({} bytes), encrypted on disk", name, text.len()),
+            None => say!("cannot save {}", name),
+        }
+    }
+
+    fn run(&mut self, name: &str) {
+        let Some(size) = self.request(files::READ, 0, name) else {
+            say!("no such program: {}", name);
+            return;
+        };
+        // Ядро загружает программу прямо из общей памяти, начиная с её начала.
+        self.shared.copy_within(files::DATA..files::DATA + size as usize, 0);
+        match spawn_image(LAUNCHER, BUFFER, size, name, NONE) {
+            Some(_) => say!("started {} from disk ({} bytes)", name, size),
+            None => say!("cannot start {}: not a program", name),
+        }
+    }
+
+    fn execute(&mut self, line: &str) {
+        let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let rest = rest.trim();
+        match command {
+            "" => {}
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME"),
+            "ls" => self.list(),
+            "cat" => self.show(rest),
+            "write" => match rest.split_once(' ') {
+                Some((name, text)) => self.save(name, text.trim()),
+                None => say!("usage: write NAME TEXT"),
+            },
+            "run" => self.run(rest),
+            _ => say!("unknown command: {} (try help)", command),
+        }
+    }
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let Some(buffer) = memory_map(BUFFER) else { return 1 };
+    let mut shell = Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) } };
+    say!("ready, type help and press enter");
+
+    let mut line = [0u8; 96];
+    let mut length = 0;
+    while let Some(key) = receive(KEYS) {
+        match key as u8 {
+            b'\n' => {
+                let text = core::str::from_utf8(&line[..length]).unwrap_or("").trim();
+                say!("= {}", text);
+                shell.execute(text);
+                length = 0;
+            }
+            8 => length = length.saturating_sub(1),
+            symbol if length < line.len() => {
+                line[length] = symbol;
+                length += 1;
+            }
+            _ => {}
+        }
+    }
+    0
+}

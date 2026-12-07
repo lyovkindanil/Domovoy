@@ -268,10 +268,11 @@ extern "sysv64" fn kernel_main(handoff: *const Handoff) -> ! {
         }
     }
 
-    // Ядро запускает единственную программу — init — и отдаёт ей ИИ-шину
-    // и право на все устройства.
+    // Ядро запускает единственную программу — init — и отдаёт ей ИИ-шину,
+    // право на все устройства и право запускать программы из файлов.
     // Всё остальное init запускает сам и сам раздаёт права.
-    let rights = alloc::vec![Some(state::Right::AI_BUS), Some(state::Right::DEVICES)];
+    let rights =
+        alloc::vec![Some(state::Right::AI_BUS), Some(state::Right::DEVICES), Some(state::Right::LAUNCHER)];
     if kernel().spawn(state::PROGRAM_INIT, rights, true).is_none() {
         fail();
     }
@@ -330,7 +331,7 @@ fn heap_self_test() -> bool {
 fn report() {
     let kernel = kernel();
     let checks = [
-        kernel.messages_delivered >= 7 && kernel.clean_exits == 5 && kernel.failed_exits == 0,
+        kernel.messages_delivered >= 7 && kernel.clean_exits == 4 && kernel.failed_exits == 0,
         kernel.rights_denied == 3,
         kernel.endpoints_closed == 3 && kernel.revoked_uses > 0,
         kernel.tasks_killed == 2,

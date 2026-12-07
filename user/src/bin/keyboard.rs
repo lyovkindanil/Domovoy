@@ -1,6 +1,7 @@
 //! keyboard — драйвер клавиатуры PS/2.
 //!
-//! Обычная программа кольца 3. У неё есть право на порты контроллера
+//! Обычная программа кольца 3. Набранные символы отправляет в канал, из
+//! которого их читает оболочка. У неё есть право на порты контроллера
 //! клавиатуры и на его линию прерывания, больше ни на что. Ошибка в драйвере
 //! не может повредить ядро: в худшем случае перестанет работать клавиатура.
 #![no_std]
@@ -10,6 +11,8 @@ use domovoy_user::*;
 
 const PORTS: u64 = 0;
 const INTERRUPT: u64 = 1;
+/// Канал, в который драйвер отправляет набранные символы.
+const KEYS: u64 = 2;
 // Номера портов отсчитываются от начала выданного диапазона (0x60).
 const DATA: u64 = 0;
 const CONTROL: u64 = 4;
@@ -48,7 +51,7 @@ fn command(code: u64) {
 /// Перевести код клавиши (набор 1) в символ.
 fn symbol(code: u64) -> Option<u8> {
     const ROWS: [(u64, &[u8]); 4] =
-        [(0x02, b"1234567890"), (0x10, b"qwertyuiop"), (0x1E, b"asdfghjkl"), (0x2C, b"zxcvbnm")];
+        [(0x02, b"1234567890-"), (0x10, b"qwertyuiop"), (0x1E, b"asdfghjkl"), (0x2C, b"zxcvbnm,.")];
     if code == 0x39 {
         return Some(b' ');
     }
@@ -74,22 +77,22 @@ pub fn main() -> u64 {
     say!("ready, waiting for keys");
 
     const ENTER: u64 = 0x1C;
-    let mut typed = [0u8; 32];
-    let mut length = 0;
+    const BACKSPACE: u64 = 0x0E;
     loop {
         if interrupt_wait(INTERRUPT).is_none() {
             return 1;
         }
         while status() & OUTPUT_FULL != 0 {
             let Some(code) = port_read(PORTS, DATA, 1) else { return 1 };
-            if code == ENTER {
-                say!("line: {}", core::str::from_utf8(&typed[..length]).unwrap_or("?"));
-                length = 0;
-            } else if let Some(key) = symbol(code) {
-                // Коды отпускания клавиш и служебные ответы сюда не попадают.
-                if length < typed.len() {
-                    typed[length] = key;
-                    length += 1;
+            // Коды отпускания клавиш и служебные ответы символов не дают.
+            let key = match code {
+                ENTER => Some(b'\n'),
+                BACKSPACE => Some(8),
+                _ => symbol(code),
+            };
+            if let Some(key) = key {
+                if !send(KEYS, key as u64) {
+                    return 1;
                 }
             }
         }

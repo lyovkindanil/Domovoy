@@ -41,8 +41,14 @@ pub fn main() -> u64 {
     let pci_ports = device_ports(DEVICES, 0xCF8, 8);
     let keyboard_ports = device_ports(DEVICES, 0x60, 5);
     let keyboard_line = device_interrupt(DEVICES, 1);
-    let (Some(pci_ports), Some(keyboard_ports), Some(keyboard_line)) = (pci_ports, keyboard_ports, keyboard_line)
+    // Набранные символы драйвер клавиатуры отправляет в этот канал.
+    let keys = endpoint_create();
+    let (Some(pci_ports), Some(keyboard_ports), Some(keyboard_line), Some(keys)) =
+        (pci_ports, keyboard_ports, keyboard_line, keys)
     else {
+        return 1;
+    };
+    let (Some(keys_out), Some(keys_in)) = (derive(keys, rights::SEND), derive(keys, rights::RECEIVE)) else {
         return 1;
     };
     // Служба pci сообщает о найденных устройствах по этому каналу.
@@ -50,7 +56,7 @@ pub fn main() -> u64 {
     let Some(report) = derive(found, rights::SEND) else { return 1 };
     say!("starting drivers: pci and keyboard, each with its own ports only");
     if spawn(program::PCI, [pci_ports, report, NONE]).is_none()
-        || spawn(program::KEYBOARD, [keyboard_ports, keyboard_line, NONE]).is_none()
+        || spawn(program::KEYBOARD, [keyboard_ports, keyboard_line, keys_out]).is_none()
     {
         return 1;
     }
@@ -67,23 +73,22 @@ pub fn main() -> u64 {
         if device & 0xFFFF_FFFF == VIRTIO_DISK && ports_base != 0 {
             let ports = device_ports(DEVICES, ports_base, VIRTIO_PORTS);
             let memory = device_memory(DEVICES);
-            // Файловая служба говорит с драйвером диска по двум каналам, а
-            // данные секторов передаёт через общую страницу памяти.
-            let (requests, replies, buffer) = (endpoint_create(), endpoint_create(), memory_create(1));
-            let (Some(ports), Some(memory), Some(requests), Some(replies), Some(buffer)) =
-                (ports, memory, requests, replies, buffer)
+            // Цепочка служб: оболочка — файловая служба — драйвер диска. Соседи
+            // говорят по каналу (запрос и ответ) и делят участок памяти для
+            // данных. Оболочка получает ещё клавиатуру и право запускать программы.
+            const LAUNCHER: u64 = 2;
+            let (disk_channel, disk_buffer) = (endpoint_create(), memory_create(1));
+            let (files_channel, files_buffer) = (endpoint_create(), memory_create(files::BUFFER_PAGES));
+            let (Some(ports), Some(memory), Some(disk_channel), Some(disk_buffer), Some(files_channel), Some(files_buffer)) =
+                (ports, memory, disk_channel, disk_buffer, files_channel, files_buffer)
             else {
                 return 1;
             };
-            let disk = [Some(ports), Some(memory), derive(requests, rights::RECEIVE), derive(replies, rights::SEND), Some(buffer)];
-            let files = [derive(requests, rights::SEND), derive(replies, rights::RECEIVE), Some(buffer)];
-            if disk.iter().chain(files.iter()).any(|right| right.is_none()) {
-                return 1;
-            }
-            say!("virtio disk found, starting its driver and the file service");
-            if spawn_with(program::DISK, disk.map(|right| right.unwrap_or(NONE))).is_none()
-                || spawn(program::FILES, files.map(|right| right.unwrap_or(NONE))).is_none()
-            {
+            say!("virtio disk found, starting its driver, the file service and the shell");
+            let started = spawn_with(program::DISK, [ports, memory, disk_channel, disk_buffer, NONE]).is_some()
+                && spawn_with(program::FILES, [disk_channel, disk_buffer, files_channel, files_buffer, NONE]).is_some()
+                && spawn_with(program::SHELL, [files_channel, files_buffer, keys_in, LAUNCHER, NONE]).is_some();
+            if !started {
                 return 1;
             }
         }

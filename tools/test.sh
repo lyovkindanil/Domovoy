@@ -41,8 +41,26 @@ PYTHON
 booted=0
 if wait_for "domovoy: boot ok" 240; then
     booted=1
-    monitor "sendkey d" "sendkey o" "sendkey m" "sendkey o" "sendkey v" "sendkey o" "sendkey y" "sendkey ret"
-    wait_for "\[keyboard\] line: domovoy" 40 || true
+    # Набрать строку на клавиатуре виртуальной машины и нажать Enter.
+    type_line() {
+        local keys=() symbol
+        while IFS= read -r -n1 symbol; do
+            case "$symbol" in
+                " ") keys+=("sendkey spc") ;;
+                ".") keys+=("sendkey dot") ;;
+                "") ;;
+                *) keys+=("sendkey $symbol") ;;
+            esac
+        done <<<"$1"
+        monitor "${keys[@]}" "sendkey ret"
+    }
+    wait_for "\[shell\] ready" 40 || true
+    type_line "ls"
+    wait_for "\[shell\] [0-9]* files" 40 || true
+    type_line "write memo kept safe"
+    type_line "cat memo"
+    type_line "run hello"
+    wait_for "\[hello\] my rights" 40 || true
 fi
 monitor "quit" 2>/dev/null || true
 wait "$QEMU" 2>/dev/null || true
@@ -61,10 +79,16 @@ expected=(
     "task 'init' exited with code 0"
     "\[pci\] port outside the granted range: denied"
     "\[pci\] [0-9]* devices found"
-    "\[keyboard\] line: domovoy"
+    "\[shell\]   hello ([0-9]* bytes)"
+    "\[shell\] saved memo (9 bytes), encrypted on disk"
+    "\[shell\] memo: kept safe"
+    "\[shell\] started hello from disk"
+    "\[hello\] hello from a program loaded from the encrypted disk"
+    "\[hello\] my rights: none, as expected"
+    "task 'hello' exited with code 0"
     "\[disk\] virtio disk ready"
     "\[files\] file boots: this is boot [0-9]* of this volume"
-    "\[files\] file note.txt: 900 bytes written and read back through encryption"
+    "\[files\] file note.txt: 900 bytes .*through encryption"
     "upper half: kernel moved to 0xffffffff80000000"
     "memory protection: kernel has"
     "timer: local APIC, clock measured at"
@@ -83,7 +107,7 @@ for line in "${expected[@]}"; do
 done
 
 # Текст файла не должен встречаться в образе диска: на диск идёт только шифртекст.
-if grep -aq "DOMOVOY SECRET NOTE" "$DISK"; then
+if grep -aq "DOMOVOY SECRET NOTE\|kept safe\|loaded from the encrypted disk" "$DISK"; then
     echo "В образе диска найден незашифрованный текст файла." >&2
     missing=1
 fi

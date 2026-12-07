@@ -31,6 +31,7 @@ pub mod program {
     pub const KEYBOARD: u64 = 7;
     pub const DISK: u64 = 8;
     pub const FILES: u64 = 9;
+    pub const SHELL: u64 = 10;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -61,6 +62,7 @@ const SYS_DEVICE_MEMORY: u64 = 15;
 const SYS_MEMORY_ALLOCATE: u64 = 16;
 const SYS_MEMORY_CREATE: u64 = 17;
 const SYS_MEMORY_MAP: u64 = 18;
+const SYS_SPAWN_IMAGE: u64 = 19;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -205,6 +207,33 @@ pub fn memory_create(pages: u64) -> Option<u64> {
 /// Отобразить участок общей памяти к себе. Возвращает его адрес.
 pub fn memory_map(memory: u64) -> Option<*mut u8> {
     value(syscall(SYS_MEMORY_MAP, memory, 0, 0, 0)).map(|address| address as *mut u8)
+}
+
+/// Запустить программу, образ которой (файл ELF длиной `length`) лежит
+/// в начале участка общей памяти. Нужно право на запуск программ.
+/// Новой программе можно передать одно право (оно станет её правом 0).
+pub fn spawn_image(launcher: u64, memory: u64, length: u64, name: &str, right: u64) -> Option<u64> {
+    value(syscall6(SYS_SPAWN_IMAGE, launcher, memory, length, name.as_ptr() as u64, name.len() as u64, right))
+}
+
+/// Как клиент разговаривает с файловой службой. Запрос — одно число:
+/// действие в старшем байте и аргумент; имя файла лежит в начале общей
+/// памяти, данные — с байта `DATA`.
+pub mod files {
+    /// Размер общей памяти клиента и службы, в страницах и байтах.
+    pub const BUFFER_PAGES: u64 = 64;
+    pub const BUFFER_BYTES: usize = BUFFER_PAGES as usize * 4096;
+    pub const DATA: usize = 64;
+    pub const ARGUMENT: u64 = (1 << 56) - 1;
+    /// Прочитать файл. Ответ — его длина.
+    pub const READ: u64 = 1;
+    /// Записать файл; аргумент — длина данных. Ответ — 0.
+    pub const WRITE: u64 = 2;
+    /// Запись каталога с номером из аргумента. Ответ — размер файла (имя
+    /// кладётся в общую память) или `EMPTY`, если запись свободна.
+    pub const ENTRY: u64 = 3;
+    pub const EMPTY: u64 = u64::MAX - 1;
+    pub const FAILED: u64 = u64::MAX;
 }
 
 /// Строка фиксированного размера для форматирования без кучи.

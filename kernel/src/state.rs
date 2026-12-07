@@ -15,6 +15,7 @@ use crate::log::Log;
 use crate::memory::{frames, phys_to_virt, FRAME_SIZE};
 use crate::paging::{self, USER_BASE};
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::mem::size_of;
@@ -53,11 +54,13 @@ const DEVICE_MEMORY_BASE: u64 = USER_BASE + (64 << 30);
 const MAX_DEVICE_MEMORY_PAGES: u64 = 64;
 const SYSCALL_MEMORY_CREATE: u64 = 17;
 const SYSCALL_MEMORY_MAP: u64 = 18;
+const SYSCALL_SPAWN_IMAGE: u64 = 19;
+const MAX_NAME_LENGTH: u64 = 16;
 
 /// Общая память видна программе по адресу `SHARED_MEMORY_BASE + номер * шаг`.
 const SHARED_MEMORY_BASE: u64 = USER_BASE + (32 << 30);
 const SHARED_MEMORY_STEP: u64 = 1 << 24;
-const MAX_SHARED_PAGES: u64 = 16;
+const MAX_SHARED_PAGES: u64 = 64;
 const MAX_SHARED_MEMORIES: usize = 256;
 
 /// Значение «ошибка» в RAX: -1. Оно же — «нет права» в аргументах.
@@ -86,7 +89,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 10] = [
+static PROGRAMS: [(&str, &[u8]); 11] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -97,6 +100,7 @@ static PROGRAMS: [(&str, &[u8]); 10] = [
     program!("keyboard"),
     program!("disk"),
     program!("files"),
+    program!("shell"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -120,6 +124,8 @@ enum Object {
     /// Участок памяти, который могут видеть несколько программ сразу:
     /// так они передают друг другу данные, не копируя их через ядро.
     Memory { index: usize },
+    /// Возможность запускать программы из файлов.
+    Launcher,
 }
 
 /// Право: объект и разрешённые действия с ним.
@@ -131,6 +137,7 @@ pub struct Right {
 
 impl Right {
     pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE };
+    pub const LAUNCHER: Right = Right { object: Object::Launcher, allowed: RIGHT_SEND };
     pub const DEVICES: Right = Right { object: Object::Devices, allowed: RIGHT_MANAGE };
 }
 
@@ -156,7 +163,7 @@ enum TaskState {
 
 struct Task {
     state: TaskState,
-    name: &'static str,
+    name: String,
     /// Сохранённые регистры задачи, пока она не выполняется.
     frame: *mut TrapFrame,
     kernel_stack_top: u64,
@@ -229,7 +236,7 @@ static mut KERNEL: Option<Kernel> = None;
 pub fn init(log: Log) {
     let idle = Task {
         state: TaskState::Running,
-        name: "idle",
+        name: String::from("idle"),
         frame: core::ptr::null_mut(),
         kernel_stack_top: 0,
         address_space: arch::read_cr3(),
@@ -305,7 +312,7 @@ impl Kernel {
         }
         self.tasks.push(Task {
             state: TaskState::Running,
-            name: "idle",
+            name: String::from("idle"),
             frame: core::ptr::null_mut(),
             kernel_stack_top: 0,
             address_space: self.kernel_address_space,
@@ -331,6 +338,11 @@ impl Kernel {
     /// кольца 3 в отдельном адресном пространстве.
     pub fn spawn(&mut self, program: usize, rights: Vec<Option<Right>>, may_spawn: bool) -> Option<usize> {
         let &(name, image) = PROGRAMS.get(program)?;
+        self.spawn_image(String::from(name), image, rights, may_spawn)
+    }
+
+    /// Создать задачу кольца 3 из образа программы (файла ELF).
+    fn spawn_image(&mut self, name: String, image: &[u8], rights: Vec<Option<Right>>, may_spawn: bool) -> Option<usize> {
         if self.tasks.len() >= MAX_TASKS {
             return None;
         }
@@ -423,7 +435,7 @@ impl Kernel {
 
     /// Аварийно завершить текущую задачу. Остальная система продолжает работу.
     pub fn kill_current(&mut self, reason: &str, address: u64) {
-        let name = self.tasks[self.current[self.cpu]].name;
+        let name = &self.tasks[self.current[self.cpu]].name;
         let _ = writeln!(self.log, "[kernel] task '{}' killed: {} at {:#x}", name, reason, address);
         self.tasks[self.current[self.cpu]].state = TaskState::Dead;
         self.tasks_killed += 1;
@@ -520,6 +532,7 @@ impl Kernel {
             SYSCALL_MEMORY_ALLOCATE => self.syscall_memory_allocate(trap),
             SYSCALL_MEMORY_CREATE => self.syscall_memory_create(trap),
             SYSCALL_MEMORY_MAP => self.syscall_memory_map(trap),
+            SYSCALL_SPAWN_IMAGE => self.syscall_spawn_image(trap),
             _ => trap.rax = DENIED,
         }
     }
@@ -535,7 +548,7 @@ impl Kernel {
         }
         let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, length as usize) };
         let text = core::str::from_utf8(bytes).unwrap_or("?");
-        let name = self.tasks[self.current[self.cpu]].name;
+        let name = &self.tasks[self.current[self.cpu]].name;
         self.log.style(2, console::MUTED);
         let _ = writeln!(self.log, "  [{}] {}", name, text);
         self.log.style(2, console::TEXT);
@@ -594,7 +607,7 @@ impl Kernel {
         } else {
             self.failed_exits += 1;
         }
-        let name = self.tasks[self.current[self.cpu]].name;
+        let name = &self.tasks[self.current[self.cpu]].name;
         let _ = writeln!(self.log, "[kernel] task '{}' exited with code {}", name, trap.rdi);
         self.tasks[self.current[self.cpu]].state = TaskState::Dead;
         self.publish(EVENT_TASK_EXITED, self.current[self.cpu]);
@@ -850,6 +863,36 @@ impl Kernel {
             paging::user_frame(space, place) == Some(frame) || paging::map_user_frame(space, place, frame).is_some()
         });
         Self::finish(trap, mapped.then_some(address));
+    }
+
+    /// Запустить программу, образ которой лежит в общей памяти (обычно его
+    /// туда положила файловая служба). Нужно право на запуск программ.
+    fn syscall_spawn_image(&mut self, trap: &mut TrapFrame) {
+        let (length, name_address, name_length, passed) = (trap.rdx, trap.r10, trap.r8, trap.r9);
+        let launcher = matches!(self.right(trap.rdi, RIGHT_SEND), Ok(Object::Launcher));
+        let memory = match self.right(trap.rsi, RIGHT_RECEIVE) {
+            Ok(Object::Memory { index }) if launcher => Some(self.shared_memories[index]),
+            _ => None,
+        };
+        let me = self.current[self.cpu];
+        let space = self.tasks[me].address_space;
+        let right = self.tasks[me].rights.get(passed as usize).copied().flatten();
+        let started = memory.and_then(|(physical, pages)| {
+            let name_ok = (1..=MAX_NAME_LENGTH).contains(&name_length)
+                && unsafe { paging::user_range_mapped(space, name_address, name_length) };
+            if !name_ok || length > pages * FRAME_SIZE || (passed != DENIED && right.is_none()) {
+                return None;
+            }
+            let name = unsafe { core::slice::from_raw_parts(name_address as *const u8, name_length as usize) };
+            if !name.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-') {
+                return None;
+            }
+            let name = String::from(core::str::from_utf8(name).ok()?);
+            // Копия образа: пока ядро его разбирает, программа не должна его менять.
+            let image = unsafe { core::slice::from_raw_parts(phys_to_virt(physical) as *const u8, length as usize) }.to_vec();
+            self.spawn_image(name, &image, alloc::vec![right], false)
+        });
+        Self::finish(trap, started.map(|id| id as u64));
     }
 
     /// Дождаться прерывания от устройства. Возвращает, сколько их пришло.

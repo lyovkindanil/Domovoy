@@ -1,0 +1,9 @@
+[package]
+name = "domovoy-install"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "Кладёт файлы в шифрованный том образа диска Domovoy OS"
+
+[dependencies]
+domovoy-volume = { path = "../../volume" }

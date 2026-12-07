@@ -14,9 +14,9 @@ use domovoy_user::*;
 
 const PORTS: u64 = 0;
 const MEMORY: u64 = 1;
-const REQUESTS: u64 = 2;
-const REPLIES: u64 = 3;
-const BUFFER: u64 = 4;
+/// Канал с клиентом: по нему приходят запросы и уходят ответы.
+const CLIENT: u64 = 2;
+const BUFFER: u64 = 3;
 
 /// Старший бит запроса: записать сектор (иначе прочитать).
 const WRITE: u64 = 1 << 63;
@@ -163,10 +163,10 @@ pub fn main() -> u64 {
     let shared = unsafe { &mut *(shared as *mut [u8; SECTOR]) };
     let mut served = 0u64;
     // Запрос: номер сектора и действие. Ответ: 0 — успех, 1 — ошибка.
-    while let Some(request) = receive(REQUESTS) {
+    while let Some(request) = receive(CLIENT) {
         let sector = request & !WRITE;
         let done = sector < sectors && disk.transfer(sector, shared, request & WRITE != 0);
-        if !send(REPLIES, if done { 0 } else { 1 }) {
+        if !send(CLIENT, if done { 0 } else { 1 }) {
             break;
         }
         served += 1;
