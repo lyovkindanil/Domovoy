@@ -135,6 +135,26 @@ pub unsafe fn protect_kernel_image(pml4: u64, image_base: u64) -> Option<ImagePr
     Some(protection)
 }
 
+/// Сменить защиту одной страницы ядра: либо запись, либо исполнение.
+///
+/// # Safety
+/// `pml4` построен `build_kernel_space`. После вызова нужно сбросить
+/// запомненные процессором переводы адресов.
+pub unsafe fn set_kernel_page(pml4: u64, address: u64, writable: bool, executable: bool) -> Option<()> {
+    if writable && executable {
+        return None;
+    }
+    let mut flags = PRESENT;
+    if writable {
+        flags |= WRITABLE;
+    }
+    if !executable {
+        flags |= NO_EXECUTE;
+    }
+    *kernel_entry(pml4, address)? = (address & ADDRESS_MASK) | flags;
+    Some(())
+}
+
 /// Создать адресное пространство приложения: отображение ядра общее,
 /// область приложения пока пуста.
 ///

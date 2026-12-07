@@ -13,6 +13,7 @@ use crate::state::kernel;
 use core::arch::global_asm;
 use core::fmt::Write;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const VECTOR_BREAKPOINT: u64 = 3;
 pub const VECTOR_PAGE_FAULT: u64 = 14;
@@ -106,6 +107,9 @@ domovoy_isr_common:
     call domovoy_interrupt_dispatch
     // Продолжаем с кадра, который выбрало ядро (возможно, другой задачи).
     mov rsp, rax
+    // Блокировку ядра отпускаем только здесь, уже уйдя со стека прежней
+    // задачи: с этого момента её может продолжить другой процессор.
+    mov byte ptr [rip + domovoy_kernel_lock], 0
     fxrstor64 [rsp]
     add rsp, 512
     pop r15
@@ -133,10 +137,12 @@ domovoy_isr_common:
 .global domovoy_syscall_entry
 .balign 16
 domovoy_syscall_entry:
-    mov [rip + domovoy_user_rsp], rsp
-    mov rsp, [rip + domovoy_kernel_rsp]
+    swapgs                                  // GS указывает на область процессора
+    mov gs:[8], rsp
+    mov rsp, gs:[0]
     push 0x1b                               // SS приложения
-    push qword ptr [rip + domovoy_user_rsp] // RSP приложения
+    push qword ptr gs:[8]                   // RSP приложения
+    swapgs                                  // возвращаем GS приложения
     push r11                                // RFLAGS
     push 0x23                               // CS приложения
     push rcx                                // RIP
@@ -151,10 +157,45 @@ extern "C" {
     static domovoy_syscall_entry: u8;
 }
 
-/// Временное место для RSP приложения на входе в системный вызов.
+/// Блокировка ядра. Ядро не рассчитано на одновременную работу на нескольких
+/// процессорах, поэтому в него входит только один процессор за раз; остальные
+/// в это время выполняют приложения или ждут. Захватывается на входе в
+/// обработчик, отпускается ассемблерной заглушкой на выходе.
 #[no_mangle]
 #[allow(non_upper_case_globals)]
-static mut domovoy_user_rsp: u64 = 0;
+static domovoy_kernel_lock: AtomicBool = AtomicBool::new(false);
+
+/// Войти в ядро: дождаться, пока из него выйдут другие процессоры.
+/// Прерывания должны быть запрещены.
+pub fn lock_kernel() {
+    while domovoy_kernel_lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+}
+
+/// Выйти из ядра (для кода, вошедшего через `lock_kernel`).
+pub fn unlock_kernel() {
+    domovoy_kernel_lock.store(false, Ordering::Release);
+}
+
+/// Номера APIC известных процессоров: индекс — номер процессора в ядре.
+static mut CPU_APIC_IDS: [u32; gdt::MAX_CPUS] = [u32::MAX; gdt::MAX_CPUS];
+
+/// Номер APIC процессора, на котором выполняется этот код.
+pub fn apic_id() -> u32 {
+    apic_read(APIC_ID) >> 24
+}
+
+/// Запомнить, что процессор с таким номером APIC — это процессор `cpu`.
+pub fn register_cpu(cpu: usize, apic_id: u32) {
+    unsafe { (*(&raw mut CPU_APIC_IDS))[cpu] = apic_id };
+}
+
+/// Номер процессора, на котором выполняется этот код.
+pub fn current_cpu() -> usize {
+    let id = apic_id();
+    unsafe { (*(&raw const CPU_APIC_IDS)).iter().position(|&known| known == id).unwrap_or(0) }
+}
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
@@ -162,7 +203,7 @@ const MSR_LSTAR: u32 = 0xC000_0082;
 const MSR_SFMASK: u32 = 0xC000_0084;
 
 /// Включить инструкцию `syscall` и указать её точку входа.
-unsafe fn init_syscall() {
+pub unsafe fn init_syscall() {
     arch::write_msr(MSR_EFER, arch::read_msr(MSR_EFER) | 1);
     // Селекторы ядра для входа; возвращаемся всегда через iretq, поэтому
     // поле для sysret не используется.
@@ -222,15 +263,25 @@ pub unsafe fn init() {
             reserved: 0,
         };
     }
-    let pointer = Pointer { limit: (size_of::<[IdtEntry; 256]>() - 1) as u16, base: idt as u64 };
-    core::arch::asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
-
+    load_idt();
     init_timer();
     init_syscall();
 }
 
+/// Загрузить общую таблицу прерываний на текущем процессоре.
+///
+/// # Safety
+/// Таблица уже заполнена вызовом `init`.
+pub unsafe fn load_idt() {
+    let pointer = Pointer { limit: (size_of::<[IdtEntry; 256]>() - 1) as u16, base: (&raw const IDT) as u64 };
+    core::arch::asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
+}
+
 /// Регистры локального контроллера прерываний (APIC) процессора.
+const APIC_ID: u64 = 0x20;
 const APIC_EOI: u64 = 0xB0;
+const APIC_COMMAND_LOW: u64 = 0x300;
+const APIC_COMMAND_HIGH: u64 = 0x310;
 const APIC_SPURIOUS: u64 = 0xF0;
 const APIC_TIMER: u64 = 0x320;
 const APIC_TIMER_INITIAL: u64 = 0x380;
@@ -242,6 +293,8 @@ const APIC_TIMER_PERIODIC: u32 = 1 << 17;
 /// Адрес регистров APIC и измеренная частота его таймера.
 static mut APIC_BASE: u64 = 0;
 static mut APIC_TIMER_HZ: u64 = 0;
+/// Сколько отсчётов таймера APIC приходится на один тик планировщика.
+static mut APIC_TIMER_PERIOD: u32 = 0;
 
 fn apic_write(register: u64, value: u32) {
     unsafe { ((*(&raw const APIC_BASE) + register) as *mut u32).write_volatile(value) }
@@ -287,33 +340,65 @@ unsafe fn init_timer() {
     outb(0x21, 0xFF);
     outb(0xA1, 0xFF);
 
+    register_cpu(0, apic_id());
     apic_write(APIC_SPURIOUS, 0x100 | VECTOR_APIC_SPURIOUS as u32); // включаем APIC
     apic_write(APIC_TIMER, APIC_TIMER_MASKED);
     apic_write(APIC_TIMER_DIVIDE, 0x3); // делитель 16
 
-    // Второй канал PIT отсчитывает 10 мс, а мы смотрим, сколько за это время
-    // насчитал таймер APIC.
-    const PIT_HZ: u32 = 1_193_182;
-    const SAMPLE_HZ: u32 = 100;
-    let pit_count = PIT_HZ / SAMPLE_HZ;
-    outb(0x61, (arch::inb(0x61) & 0xFC) | 1); // счёт разрешён, динамик выключен
-    outb(0x43, 0xB0); // канал 2, однократный отсчёт
-    outb(0x42, pit_count as u8);
-    outb(0x42, (pit_count >> 8) as u8);
+    // PIT отсчитывает 10 мс, а мы смотрим, сколько за это время насчитал таймер APIC.
+    const SAMPLE_HZ: u64 = 100;
     apic_write(APIC_TIMER_INITIAL, u32::MAX);
-    while arch::inb(0x61) & 0x20 == 0 {
-        core::hint::spin_loop();
-    }
+    pit_wait(1_000_000 / SAMPLE_HZ as u32);
     let counted = u32::MAX - apic_read(APIC_TIMER_CURRENT);
     apic_write(APIC_TIMER_INITIAL, 0);
     if counted == 0 {
         return;
     }
-    *(&raw mut APIC_TIMER_HZ) = counted as u64 * 16 * SAMPLE_HZ as u64;
+    *(&raw mut APIC_TIMER_HZ) = counted as u64 * 16 * SAMPLE_HZ;
+    *(&raw mut APIC_TIMER_PERIOD) = ((counted as u64 * SAMPLE_HZ / TIMER_HZ as u64) as u32).max(1);
+    start_timer();
+}
 
-    let period = (counted as u64 * SAMPLE_HZ as u64 / TIMER_HZ as u64) as u32;
+/// Запустить тики планировщика на текущем процессоре.
+unsafe fn start_timer() {
+    apic_write(APIC_TIMER_DIVIDE, 0x3);
     apic_write(APIC_TIMER, VECTOR_TIMER as u32 | APIC_TIMER_PERIODIC);
-    apic_write(APIC_TIMER_INITIAL, period.max(1));
+    apic_write(APIC_TIMER_INITIAL, *(&raw const APIC_TIMER_PERIOD));
+}
+
+/// Включить APIC и таймер на дополнительном процессоре. Частота уже измерена
+/// на первом: у процессоров одной машины она одинакова.
+///
+/// # Safety
+/// Вызывается на новом процессоре после `load_idt`, с запрещёнными прерываниями.
+pub unsafe fn init_secondary() {
+    const APIC_BASE_MSR: u32 = 0x1B;
+    arch::write_msr(APIC_BASE_MSR, arch::read_msr(APIC_BASE_MSR) | 1 << 11);
+    apic_write(APIC_SPURIOUS, 0x100 | VECTOR_APIC_SPURIOUS as u32);
+    start_timer();
+    init_syscall();
+}
+
+/// Подождать заданное число микросекунд (до 50 000) по второму каналу PIT.
+pub fn pit_wait(microseconds: u32) {
+    const PIT_HZ: u64 = 1_193_182;
+    let count = (PIT_HZ * microseconds as u64 / 1_000_000).clamp(1, 0xFFFF) as u16;
+    outb(0x61, (arch::inb(0x61) & 0xFC) | 1); // счёт разрешён, динамик выключен
+    outb(0x43, 0xB0); // канал 2, однократный отсчёт
+    outb(0x42, count as u8);
+    outb(0x42, (count >> 8) as u8);
+    while arch::inb(0x61) & 0x20 == 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Послать другому процессору служебную команду через APIC.
+pub fn send_processor_command(apic_id: u32, command: u32) {
+    apic_write(APIC_COMMAND_HIGH, apic_id << 24);
+    apic_write(APIC_COMMAND_LOW, command);
+    while apic_read(APIC_COMMAND_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
 }
 
 fn exception_name(vector: u64) -> &'static str {
@@ -330,7 +415,9 @@ fn exception_name(vector: u64) -> &'static str {
 /// Общая точка входа всех прерываний. Вызывается из ассемблерной заглушки.
 #[no_mangle]
 extern "sysv64" fn domovoy_interrupt_dispatch(frame: *mut TrapFrame) -> *mut TrapFrame {
+    lock_kernel();
     let kernel = kernel();
+    kernel.cpu = current_cpu();
     kernel.save_current_frame(frame);
     let trap = unsafe { &mut *frame };
 

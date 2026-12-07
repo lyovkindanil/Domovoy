@@ -35,7 +35,10 @@ struct Pointer {
     base: u64,
 }
 
-static mut TSS: Tss = Tss {
+/// Сколько процессоров ядро готово обслуживать.
+pub const MAX_CPUS: usize = 8;
+
+const EMPTY_TSS: Tss = Tss {
     reserved0: 0,
     rsp0: 0,
     rsp1: 0,
@@ -47,7 +50,7 @@ static mut TSS: Tss = Tss {
     io_map_base: size_of::<Tss>() as u16,
 };
 
-static mut GDT: [u64; 7] = [
+const INITIAL_GDT: [u64; 7] = [
     0,
     0x00AF_9A00_0000_FFFF, // код ядра, 64 бита
     0x00CF_9200_0000_FFFF, // данные ядра
@@ -56,6 +59,22 @@ static mut GDT: [u64; 7] = [
     0,                     // TSS, младшая половина (заполняется в init)
     0,                     // TSS, старшая половина
 ];
+
+/// Личная область процессора, на которую указывает регистр GS на входе
+/// в системный вызов. Порядок полей известен ассемблерной заглушке.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CpuArea {
+    /// Стек ядра задачи, которая сейчас выполняется на этом процессоре.
+    kernel_rsp: u64,
+    /// Временное место для RSP приложения.
+    user_rsp: u64,
+}
+
+// У каждого процессора свои TSS и GDT: в TSS записан его текущий стек ядра.
+static mut TSS: [Tss; MAX_CPUS] = [EMPTY_TSS; MAX_CPUS];
+static mut GDT: [[u64; 7]; MAX_CPUS] = [INITIAL_GDT; MAX_CPUS];
+static mut CPU_AREAS: [CpuArea; MAX_CPUS] = [CpuArea { kernel_rsp: 0, user_rsp: 0 }; MAX_CPUS];
 
 global_asm!(
     r#"
@@ -86,17 +105,18 @@ extern "sysv64" {
     fn domovoy_load_gdt(pointer: *const Pointer);
 }
 
-/// Установить собственные GDT и TSS.
+/// Установить GDT и TSS процессора с номером `cpu`.
 ///
 /// # Safety
-/// Вызывается один раз при загрузке, с запрещёнными прерываниями.
-pub unsafe fn init(double_fault_stack_top: u64) {
-    let tss = &raw mut TSS;
+/// Вызывается один раз на каждом процессоре, с запрещёнными прерываниями.
+pub unsafe fn init(cpu: usize, double_fault_stack_top: u64) {
+    const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+    let tss = &raw mut (*(&raw mut TSS))[cpu];
     (*tss).ist[0] = double_fault_stack_top;
 
     let base = tss as u64;
     let limit = (size_of::<Tss>() - 1) as u64;
-    let gdt = &raw mut GDT;
+    let gdt = &raw mut (*(&raw mut GDT))[cpu];
     (*gdt)[5] = limit
         | ((base & 0xFF_FFFF) << 16)
         | (0x89 << 40) // присутствует, тип «свободный 64-битный TSS»
@@ -106,18 +126,15 @@ pub unsafe fn init(double_fault_stack_top: u64) {
     let pointer = Pointer { limit: (size_of::<[u64; 7]>() - 1) as u16, base: gdt as u64 };
     let _ = (KERNEL_DATA, TSS_SELECTOR);
     domovoy_load_gdt(&pointer);
+    // Заглушка системного вызова находит область процессора через swapgs.
+    crate::arch::write_msr(MSR_KERNEL_GS_BASE, &raw const (*(&raw const CPU_AREAS))[cpu] as u64);
 }
 
-/// Стек ядра текущей задачи для входа через инструкцию `syscall`:
-/// процессор в этом случае стек не переключает, это делает заглушка.
-#[no_mangle]
-#[allow(non_upper_case_globals)]
-static mut domovoy_kernel_rsp: u64 = 0;
-
-/// Задать стек ядра для следующего входа из кольца 3: и для прерываний, и для `syscall`.
-pub fn set_kernel_stack(top: u64) {
+/// Задать стек ядра для следующего входа из кольца 3 на процессоре `cpu`:
+/// и для прерываний (через TSS), и для `syscall` (через область процессора).
+pub fn set_kernel_stack(cpu: usize, top: u64) {
     unsafe {
-        (*(&raw mut TSS)).rsp0 = top;
-        *(&raw mut domovoy_kernel_rsp) = top;
+        (*(&raw mut TSS))[cpu].rsp0 = top;
+        (*(&raw mut CPU_AREAS))[cpu].kernel_rsp = top;
     }
 }

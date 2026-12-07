@@ -69,6 +69,19 @@ impl MemoryMap {
         }
     }
 
+    /// Свободна ли страница по этому адресу (в том числе в первом мегабайте,
+    /// который выделитель кадров не трогает).
+    pub fn page_is_free(&self, address: u64) -> bool {
+        const BOOT_SERVICES_CODE: u32 = 3;
+        const BOOT_SERVICES_DATA: u32 = 4;
+        (0..self.len()).filter_map(|index| self.get(index)).any(|descriptor| {
+            let end = descriptor.physical_start + descriptor.number_of_pages * FRAME_SIZE;
+            matches!(descriptor.kind, BOOT_SERVICES_CODE | BOOT_SERVICES_DATA | CONVENTIONAL_MEMORY)
+                && descriptor.physical_start <= address
+                && address + FRAME_SIZE <= end
+        })
+    }
+
     /// Верхняя граница оперативной памяти. Области устройств не учитываются:
     /// они могут лежать очень высоко, и отображать всё до них незачем.
     pub fn physical_limit(&self) -> u64 {

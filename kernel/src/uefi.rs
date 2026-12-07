@@ -129,6 +129,8 @@ const PIXEL_BGR: u32 = 1;
 /// Всё, что ядро получает от прошивки перед тем, как остаться одному.
 pub struct BootInfo {
     pub framebuffer: Option<FramebufferInfo>,
+    /// Адрес корневого указателя таблиц ACPI или 0, если прошивка его не дала.
+    pub acpi_rsdp: u64,
     pub memory_map: MemoryMap,
 }
 
@@ -165,6 +167,44 @@ unsafe fn find_framebuffer(boot_services: &BootServices) -> Option<FramebufferIn
     })
 }
 
+const ACPI_2_GUID: Guid = Guid {
+    a: 0x8868_e871,
+    b: 0xe4f1,
+    c: 0x11d3,
+    d: [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
+};
+const ACPI_1_GUID: Guid = Guid {
+    a: 0xeb9d_2d30,
+    b: 0x2d88,
+    c: 0x11d3,
+    d: [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
+};
+
+/// Найти таблицы ACPI в списке таблиц, которые прошивка передаёт системе.
+unsafe fn find_acpi(system_table: &SystemTable) -> u64 {
+    #[repr(C)]
+    struct ConfigurationEntry {
+        guid: Guid,
+        table: u64,
+    }
+    let same = |left: &Guid, right: &Guid| left.a == right.a && left.b == right.b && left.c == right.c && left.d == right.d;
+    let entries = system_table.configuration_table as *const ConfigurationEntry;
+    if entries.is_null() {
+        return 0;
+    }
+    let mut found = 0;
+    for index in 0..system_table.number_of_table_entries {
+        let entry = &*entries.add(index);
+        if same(&entry.guid, &ACPI_2_GUID) {
+            return entry.table;
+        }
+        if same(&entry.guid, &ACPI_1_GUID) {
+            found = entry.table;
+        }
+    }
+    found
+}
+
 /// Собрать сведения у прошивки и завершить её загрузочные службы.
 /// После успешного возврата машиной управляет только ядро.
 ///
@@ -176,6 +216,7 @@ pub unsafe fn exit_to_kernel(image: Handle, system_table: *mut SystemTable) -> R
     }
     let boot_services = &*(*system_table).boot_services;
     let framebuffer = find_framebuffer(boot_services);
+    let acpi_rsdp = find_acpi(&*system_table);
 
     let buffer = (&raw mut MAP_BUFFER) as *mut u8;
     // Ключ карты устаревает, если прошивка успела что-то выделить между
@@ -198,6 +239,7 @@ pub unsafe fn exit_to_kernel(image: Handle, system_table: *mut SystemTable) -> R
         if (boot_services.exit_boot_services)(image, map_key) == SUCCESS {
             return Ok(BootInfo {
                 framebuffer,
+                acpi_rsdp,
                 memory_map: MemoryMap::new(buffer, map_size, descriptor_size),
             });
         }

@@ -1,13 +1,14 @@
 //! Состояние ядра: задачи, планировщик, права, обмен сообщениями,
 //! ИИ-шина и системные вызовы.
 //!
-//! Ядро работает на одном процессоре и никогда не прерывается само
-//! (прерывания запрещены, пока выполняется код ядра), поэтому всё состояние
-//! лежит в одной структуре без блокировок.
+//! Код ядра никогда не прерывается (прерывания в нём запрещены), а входит в
+//! него только один процессор за раз: вход охраняет общая блокировка
+//! (см. `interrupts::lock_kernel`). Поэтому всё состояние лежит в одной
+//! структуре. Приложения при этом выполняются на всех процессорах сразу.
 
 use crate::arch;
 use crate::console;
-use crate::gdt;
+use crate::gdt::{self, MAX_CPUS};
 use crate::interrupts::TrapFrame;
 use crate::loader;
 use crate::log::Log;
@@ -139,8 +140,6 @@ enum Refusal {
     Revoked,
 }
 
-/// Номер задачи простоя: это сам загрузочный поток ядра.
-const IDLE: usize = 0;
 
 pub struct Kernel {
     pub log: Log,
@@ -148,7 +147,14 @@ pub struct Kernel {
     tasks: Vec<Task>,
     endpoints: Vec<Endpoint>,
     events: VecDeque<u64>,
-    current: usize,
+    /// Какая задача выполняется на каждом процессоре.
+    current: [usize; MAX_CPUS],
+    /// Процессор, который сейчас находится в ядре (ядро занимает один за раз).
+    pub cpu: usize,
+    /// Число работающих процессоров. Первые `cpus` задач — их задачи простоя.
+    pub cpus: usize,
+    /// Сколько раз каждый процессор брался за задачу.
+    pub runs_on_cpu: [u64; MAX_CPUS],
     pub ticks: u64,
     pub preemptions: u64,
     pub messages_delivered: u64,
@@ -192,7 +198,10 @@ pub fn init(log: Log) {
         tasks,
         endpoints: Vec::new(),
         events: VecDeque::new(),
-        current: IDLE,
+        current: [0; MAX_CPUS],
+        cpu: 0,
+        cpus: 1,
+        runs_on_cpu: [0; MAX_CPUS],
         ticks: 0,
         preemptions: 0,
         messages_delivered: 0,
@@ -228,18 +237,48 @@ pub fn settled() -> bool {
 
 impl Kernel {
     pub fn save_current_frame(&mut self, frame: *mut TrapFrame) {
-        self.tasks[self.current].frame = frame;
+        self.tasks[self.current[self.cpu]].frame = frame;
     }
 
     pub fn current_frame(&self) -> *mut TrapFrame {
-        self.tasks[self.current].frame
+        self.tasks[self.current[self.cpu]].frame
     }
 
     /// Перейти на собственные таблицы страниц ядра.
     pub fn adopt_address_space(&mut self, pml4: u64) {
         self.kernel_address_space = pml4;
-        self.tasks[IDLE].address_space = pml4;
+        self.tasks[0].address_space = pml4;
         unsafe { arch::write_cr3(pml4) };
+    }
+
+    /// Учесть ещё один процессор: завести для него задачу простоя.
+    /// Возвращает номер процессора. Вызывается до запуска первой программы.
+    pub fn add_processor(&mut self) -> Option<usize> {
+        if self.cpus >= MAX_CPUS || self.tasks.len() != self.cpus {
+            return None;
+        }
+        self.tasks.push(Task {
+            state: TaskState::Running,
+            name: "idle",
+            frame: core::ptr::null_mut(),
+            kernel_stack_top: 0,
+            address_space: self.kernel_address_space,
+            rights: Vec::new(),
+            may_spawn: false,
+            outgoing: 0,
+            boosted_until: 0,
+        });
+        self.current[self.cpus] = self.cpus;
+        self.cpus += 1;
+        Some(self.cpus - 1)
+    }
+
+    /// Убрать процессор, который не удалось запустить.
+    pub fn remove_last_processor(&mut self) {
+        if self.cpus > 1 && self.tasks.len() == self.cpus {
+            self.tasks.pop();
+            self.cpus -= 1;
+        }
     }
 
     /// Загрузить программу из встроенного образа и создать для неё задачу
@@ -295,50 +334,54 @@ impl Kernel {
     fn schedule(&mut self) {
         let count = self.tasks.len();
         let ready = |kernel: &Kernel, boosted: bool| {
-            (1..=count).map(|offset| (kernel.current + offset) % count).find(|&index| {
+            (1..=count).map(|offset| (kernel.current[kernel.cpu] + offset) % count).find(|&index| {
                 let task = &kernel.tasks[index];
-                index != IDLE && task.state == TaskState::Ready && (!boosted || task.boosted_until > kernel.ticks)
+                index >= kernel.cpus && task.state == TaskState::Ready && (!boosted || task.boosted_until > kernel.ticks)
             })
         };
         let favoured = ready(self, true);
-        let next = favoured.or_else(|| ready(self, false)).unwrap_or(IDLE);
-        if self.tasks[self.current].state == TaskState::Running {
-            if next == IDLE || next == self.current {
+        let next = favoured.or_else(|| ready(self, false)).unwrap_or(self.cpu);
+        if self.tasks[self.current[self.cpu]].state == TaskState::Running {
+            if next == self.cpu || next == self.current[self.cpu] {
                 return; // больше некому работать, текущая задача продолжает
             }
-            self.tasks[self.current].state = TaskState::Ready;
+            self.tasks[self.current[self.cpu]].state = TaskState::Ready;
         }
         if favoured.is_some() {
             self.boosted_picks += 1;
         }
-        self.current = next;
+        self.current[self.cpu] = next;
         let task = &mut self.tasks[next];
         task.state = TaskState::Running;
-        gdt::set_kernel_stack(task.kernel_stack_top);
+        gdt::set_kernel_stack(self.cpu, task.kernel_stack_top);
         if arch::read_cr3() != task.address_space {
             unsafe { arch::write_cr3(task.address_space) };
         }
-        if next == IDLE {
-            self.settled = !self.tasks.iter().skip(1).any(|task| task.state == TaskState::Ready);
+        if next >= self.cpus {
+            self.runs_on_cpu[self.cpu] += 1;
         }
     }
 
     pub fn on_timer_tick(&mut self) {
-        self.ticks += 1;
-        let before = self.current;
+        if self.cpu == 0 {
+            self.ticks += 1; // время считает первый процессор
+        }
+        let before = self.current[self.cpu];
         self.schedule();
-        if before != IDLE && self.current != before {
+        if before >= self.cpus && self.current[self.cpu] != before {
             self.preemptions += 1;
         }
+        let busy = |task: &Task| matches!(task.state, TaskState::Ready | TaskState::Running);
+        self.settled = !self.tasks.iter().skip(self.cpus).any(busy);
     }
 
     /// Аварийно завершить текущую задачу. Остальная система продолжает работу.
     pub fn kill_current(&mut self, reason: &str, address: u64) {
-        let name = self.tasks[self.current].name;
+        let name = self.tasks[self.current[self.cpu]].name;
         let _ = writeln!(self.log, "[kernel] task '{}' killed: {} at {:#x}", name, reason, address);
-        self.tasks[self.current].state = TaskState::Dead;
+        self.tasks[self.current[self.cpu]].state = TaskState::Dead;
         self.tasks_killed += 1;
-        self.publish(EVENT_TASK_KILLED, self.current);
+        self.publish(EVENT_TASK_KILLED, self.current[self.cpu]);
         self.schedule();
     }
 
@@ -361,7 +404,7 @@ impl Kernel {
 
     /// Найти право текущей задачи по номеру и проверить разрешение.
     fn right(&mut self, number: u64, needed: u8) -> Result<Object, Refusal> {
-        let right = self.tasks[self.current].rights.get(number as usize).copied().flatten();
+        let right = self.tasks[self.current[self.cpu]].rights.get(number as usize).copied().flatten();
         let refusal = match right {
             Some(right) if right.allowed & needed == needed => match right.object {
                 Object::Endpoint { index, generation } => {
@@ -378,7 +421,7 @@ impl Kernel {
         match refusal {
             Refusal::NoRight => {
                 self.rights_denied += 1;
-                self.publish(EVENT_ACCESS_DENIED, self.current);
+                self.publish(EVENT_ACCESS_DENIED, self.current[self.cpu]);
             }
             Refusal::Revoked => self.revoked_uses += 1,
         }
@@ -399,7 +442,7 @@ impl Kernel {
 
     /// Положить право в таблицу текущей задачи; возвращает его номер.
     fn add_right(&mut self, right: Right) -> Option<u64> {
-        let rights = &mut self.tasks[self.current].rights;
+        let rights = &mut self.tasks[self.current[self.cpu]].rights;
         if let Some(free) = rights.iter().position(|slot| slot.is_none()) {
             rights[free] = Some(right);
             return Some(free as u64);
@@ -431,14 +474,14 @@ impl Kernel {
         let (address, length) = (trap.rdi, trap.rsi);
         // Ядро читает по указателю приложения, только убедившись, что весь
         // диапазон действительно принадлежит этому приложению.
-        let space = self.tasks[self.current].address_space;
+        let space = self.tasks[self.current[self.cpu]].address_space;
         if length > MAX_LOG_LENGTH || !unsafe { paging::user_range_mapped(space, address, length) } {
             trap.rax = DENIED;
             return;
         }
         let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, length as usize) };
         let text = core::str::from_utf8(bytes).unwrap_or("?");
-        let name = self.tasks[self.current].name;
+        let name = self.tasks[self.current[self.cpu]].name;
         self.log.style(2, console::MUTED);
         let _ = writeln!(self.log, "  [{}] {}", name, text);
         self.log.style(2, console::TEXT);
@@ -462,8 +505,8 @@ impl Kernel {
                 trap.rax = 0;
             }
             None => {
-                self.tasks[self.current].outgoing = trap.rsi;
-                self.tasks[self.current].state = TaskState::Sending(endpoint);
+                self.tasks[self.current[self.cpu]].outgoing = trap.rsi;
+                self.tasks[self.current[self.cpu]].state = TaskState::Sending(endpoint);
                 self.schedule();
             }
         }
@@ -485,7 +528,7 @@ impl Kernel {
                 self.messages_delivered += 1;
             }
             None => {
-                self.tasks[self.current].state = TaskState::Receiving(endpoint);
+                self.tasks[self.current[self.cpu]].state = TaskState::Receiving(endpoint);
                 self.schedule();
             }
         }
@@ -497,10 +540,10 @@ impl Kernel {
         } else {
             self.failed_exits += 1;
         }
-        let name = self.tasks[self.current].name;
+        let name = self.tasks[self.current[self.cpu]].name;
         let _ = writeln!(self.log, "[kernel] task '{}' exited with code {}", name, trap.rdi);
-        self.tasks[self.current].state = TaskState::Dead;
-        self.publish(EVENT_TASK_EXITED, self.current);
+        self.tasks[self.current[self.cpu]].state = TaskState::Dead;
+        self.publish(EVENT_TASK_EXITED, self.current[self.cpu]);
         self.schedule();
     }
 
@@ -561,12 +604,12 @@ impl Kernel {
                 self.revoked_uses += 1;
             }
         }
-        self.publish(EVENT_ENDPOINT_CLOSED, self.current);
+        self.publish(EVENT_ENDPOINT_CLOSED, self.current[self.cpu]);
         trap.rax = 0;
     }
 
     fn syscall_spawn(&mut self, trap: &mut TrapFrame) {
-        if !self.tasks[self.current].may_spawn {
+        if !self.tasks[self.current[self.cpu]].may_spawn {
             self.rights_denied += 1;
             trap.rax = DENIED;
             return;
@@ -574,7 +617,7 @@ impl Kernel {
         // Передаваемые права копируются в таблицу новой задачи под номерами 0, 1, 2.
         let mut rights = Vec::new();
         for number in [trap.rsi, trap.rdx, trap.r10] {
-            let right = self.tasks[self.current].rights.get(number as usize).copied().flatten();
+            let right = self.tasks[self.current[self.cpu]].rights.get(number as usize).copied().flatten();
             if number != DENIED && right.is_none() {
                 trap.rax = DENIED;
                 return;
@@ -601,7 +644,7 @@ impl Kernel {
                 trap.rdx = word;
             }
             None => {
-                self.tasks[self.current].state = TaskState::AwaitingEvent;
+                self.tasks[self.current[self.cpu]].state = TaskState::AwaitingEvent;
                 self.schedule();
             }
         }
@@ -615,7 +658,7 @@ impl Kernel {
             return;
         }
         let (target, ticks) = (trap.rsi as usize, trap.rdx);
-        let acceptable = target != IDLE
+        let acceptable = target >= self.cpus
             && ticks <= MAX_BOOST_TICKS
             && self.tasks.get(target).is_some_and(|task| task.state != TaskState::Dead);
         if acceptable {

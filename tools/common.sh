@@ -34,7 +34,7 @@ build_kernel() {
     find_ovmf
     cp "$OVMF_VARS" "$BUILD/ovmf-vars.fd"
     QEMU_ARGS=(
-        -machine q35 -m 512M
+        -machine q35 -m 512M -smp "${DOMOVOY_CPUS:-2}"
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
         -drive "if=pflash,format=raw,file=$BUILD/ovmf-vars.fd"
         -drive "format=raw,file=fat:rw:$ESP"

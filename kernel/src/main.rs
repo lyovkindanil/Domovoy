@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod acpi;
 mod arch;
 mod console;
 mod font;
@@ -20,6 +21,7 @@ mod log;
 mod memory;
 mod paging;
 mod serial;
+mod smp;
 mod state;
 mod uefi;
 
@@ -141,7 +143,7 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
     // Запасной стек для двойной ошибки, собственные сегменты и таблица прерываний.
     let Some(emergency_stack) = memory::frames().allocate_contiguous(4) else { fail() };
     unsafe {
-        gdt::init(emergency_stack + 4 * memory::FRAME_SIZE);
+        gdt::init(0, emergency_stack + 4 * memory::FRAME_SIZE);
     }
 
     let physical_limit = boot_info.memory_map.physical_limit().max(framebuffer_end);
@@ -178,6 +180,24 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
         fail();
     }
 
+    // Будим остальные процессоры. Задачи они начнут брать позже, по разрешению.
+    let trampoline_free = boot_info.memory_map.page_is_free(0x8000);
+    match unsafe { acpi::find_processors(boot_info.acpi_rsdp) } {
+        Some(processors) => {
+            let online = unsafe { smp::start_processors(&processors, trampoline_free) };
+            let _ = writeln!(
+                kernel().log,
+                "[{}] processors: {} found in ACPI tables, {} online",
+                if online == processors.count { "ok" } else { "--" },
+                processors.described,
+                online
+            );
+        }
+        None => {
+            let _ = writeln!(kernel().log, "[--] processors: no ACPI tables, staying on one");
+        }
+    }
+
     // Ядро запускает единственную программу — init — и отдаёт ей ИИ-шину.
     // Всё остальное init запускает сам и сам раздаёт права.
     let rights = alloc::vec![Some(state::Right::AI_BUS)];
@@ -187,12 +207,16 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
     let _ = writeln!(kernel().log, "[ok] loader: init loaded from its ELF image and started in ring 3");
 
     // Загрузочный поток становится задачей простоя: спит, пока не придёт прерывание.
+    // С этого момента в состояние ядра входят только через блокировку.
+    smp::release();
     arch::enable_interrupts();
     while !state::settled() {
         arch::wait_for_interrupt();
     }
     arch::disable_interrupts();
+    interrupts::lock_kernel();
     report();
+    interrupts::unlock_kernel();
     arch::enable_interrupts();
     loop {
         arch::wait_for_interrupt();
@@ -239,7 +263,9 @@ fn report() {
         kernel.rights_denied == 2,
         kernel.endpoints_closed == 3 && kernel.revoked_uses > 0,
         kernel.tasks_killed == 2,
-        kernel.preemptions > 0,
+        // Отбирать процессор приходится, только если задач больше, чем процессоров.
+        kernel.preemptions > 0 || kernel.cpus > 2,
+        kernel.cpus == 1 || kernel.runs_on_cpu[..kernel.cpus].iter().filter(|&&runs| runs > 0).count() > 1,
         kernel.hints_accepted == 4 && kernel.hints_rejected == 1 && kernel.events_dropped > 0,
     ];
     let mark = |passed: bool| if passed { "ok" } else { "!!" };
@@ -276,6 +302,11 @@ fn report() {
         kernel.events_dropped,
         kernel.events_published
     );
+    let _ = write!(log, "[{}] processors: tasks were started", mark(checks[6]));
+    for (cpu, runs) in kernel.runs_on_cpu[..kernel.cpus].iter().enumerate() {
+        let _ = write!(log, "{} {} times on cpu {}", if cpu == 0 { "" } else { "," }, runs, cpu);
+    }
+    let _ = writeln!(log);
     if kernel.unexpected_interrupts > 0 {
         let _ = writeln!(log, "[--] {} unexpected interrupts ignored", kernel.unexpected_interrupts);
     }

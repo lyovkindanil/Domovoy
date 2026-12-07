@@ -27,6 +27,7 @@ expected=(
     "task 'init' exited with code 0"
     "memory protection: kernel has"
     "timer: local APIC, clock measured at"
+    "processors: ${DOMOVOY_CPUS:-2} found in ACPI tables, ${DOMOVOY_CPUS:-2} online"
     "task 'injector' killed: tried to run data as code"
     "task 'rogue' killed: page fault at 0x100000"
     "task 'ping' exited with code 0"

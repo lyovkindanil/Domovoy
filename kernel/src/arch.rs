@@ -113,3 +113,21 @@ pub unsafe fn enable_memory_protection() {
         options(nomem, nostack)
     );
 }
+
+pub fn read_cr0() -> u64 {
+    let value: u64;
+    unsafe { asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+pub fn read_cr4() -> u64 {
+    let value: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+/// Заставить процессор забыть запомненные переводы адресов после того, как
+/// изменились права страниц ядра.
+pub fn flush_address_translation() {
+    unsafe { write_cr3(read_cr3()) };
+}
