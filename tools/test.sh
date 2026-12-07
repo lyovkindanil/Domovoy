@@ -17,8 +17,24 @@ cat "$LOG" 2>/dev/null || true
 echo "-------------------"
 
 # Ядро пишет 0x10 в порт завершения, QEMU превращает это в код (0x10 << 1) | 1 = 33.
-if [ "$status" -eq 33 ] && grep -q "domovoy: boot ok" "$LOG"; then
-    echo "Проверка пройдена: ядро загрузилось."
+# Кроме итоговой строки проверяем ключевые события самопроверки.
+expected=(
+    "\[ping\] got reply 6"
+    "rogue\] send without a right returned -1"
+    "task 'rogue' killed: page fault at 0x100000"
+    "task 'ping' exited with code 0"
+    "domovoy: boot ok"
+)
+missing=0
+for line in "${expected[@]}"; do
+    if ! grep -aq "$line" "$LOG"; then
+        echo "В журнале нет ожидаемой строки: $line" >&2
+        missing=1
+    fi
+done
+
+if [ "$status" -eq 33 ] && [ "$missing" -eq 0 ]; then
+    echo "Проверка пройдена: ядро загрузилось, задачи и обмен сообщениями работают."
 else
     echo "Проверка не пройдена (код QEMU: $status)." >&2
     exit 1

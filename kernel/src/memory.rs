@@ -4,6 +4,12 @@ pub const FRAME_SIZE: u64 = 4096;
 
 /// Тип области «обычная свободная память» в карте UEFI.
 const CONVENTIONAL_MEMORY: u32 = 7;
+/// Типы областей, за которыми стоит оперативная память: код и данные
+/// загрузчика и прошивки, свободная память, таблицы ACPI.
+const RAM_KINDS_FIRST: u32 = 1;
+const RAM_KINDS_LAST: u32 = 7;
+const ACPI_RECLAIMABLE: u32 = 9;
+const ACPI_NVS: u32 = 10;
 
 /// Память ниже 1 МиБ не трогаем: там живут таблицы прошивки и старые устройства.
 const LOW_MEMORY_LIMIT: u64 = 0x10_0000;
@@ -63,6 +69,21 @@ impl MemoryMap {
         }
     }
 
+    /// Верхняя граница оперативной памяти. Области устройств не учитываются:
+    /// они могут лежать очень высоко, и отображать всё до них незачем.
+    pub fn physical_limit(&self) -> u64 {
+        let mut limit = 0;
+        for index in 0..self.len() {
+            if let Some(descriptor) = self.get(index) {
+                if !matches!(descriptor.kind, RAM_KINDS_FIRST..=RAM_KINDS_LAST | ACPI_RECLAIMABLE | ACPI_NVS) {
+                    continue;
+                }
+                limit = limit.max(descriptor.physical_start + descriptor.number_of_pages * FRAME_SIZE);
+            }
+        }
+        limit
+    }
+
     pub fn summary(&self) -> MemorySummary {
         let mut summary = MemorySummary { usable_bytes: 0, usable_regions: 0, largest_region_bytes: 0 };
         for index in 0..self.len() {
@@ -106,6 +127,23 @@ impl FrameAllocator {
                 if candidate + FRAME_SIZE <= end {
                     self.next = candidate + FRAME_SIZE;
                     self.allocated += 1;
+                    return Some(candidate);
+                }
+            }
+            self.region += 1;
+            self.next = 0;
+        }
+        None
+    }
+
+    /// Выдать несколько кадров, идущих в памяти подряд (например, под стек).
+    pub fn allocate_contiguous(&mut self, count: u64) -> Option<u64> {
+        while self.region < self.map.len() {
+            if let Some((start, end)) = self.map.usable_region(self.region) {
+                let candidate = self.next.max(start);
+                if candidate + count * FRAME_SIZE <= end {
+                    self.next = candidate + count * FRAME_SIZE;
+                    self.allocated += count;
                     return Some(candidate);
                 }
             }

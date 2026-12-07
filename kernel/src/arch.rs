@@ -39,3 +39,40 @@ pub fn halt_forever() -> ! {
 pub fn qemu_exit(code: u8) {
     outb(0xF4, code);
 }
+
+/// Разрешить аппаратные прерывания.
+#[inline]
+pub fn enable_interrupts() {
+    unsafe { asm!("sti", options(nomem, nostack)) };
+}
+
+/// Усыпить процессор до следующего прерывания.
+#[inline]
+pub fn wait_for_interrupt() {
+    unsafe { asm!("hlt", options(nomem, nostack)) };
+}
+
+/// Адрес, обращение к которому вызвало последнюю ошибку страницы.
+#[inline]
+pub fn read_cr2() -> u64 {
+    let value: u64;
+    unsafe { asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+/// Физический адрес корневой таблицы страниц текущего адресного пространства.
+#[inline]
+pub fn read_cr3() -> u64 {
+    let value: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+/// Переключить адресное пространство.
+///
+/// # Safety
+/// `pml4` должен указывать на корректную корневую таблицу, в которой отображено ядро.
+#[inline]
+pub unsafe fn write_cr3(pml4: u64) {
+    asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags));
+}

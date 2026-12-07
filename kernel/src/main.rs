@@ -10,45 +10,24 @@
 mod arch;
 mod console;
 mod font;
+mod gdt;
+mod interrupts;
+mod log;
 mod memory;
+mod paging;
 mod serial;
+mod state;
 mod uefi;
+mod user;
 
 use console::Console;
-use core::fmt::{self, Write};
+use core::fmt::Write;
+use log::Log;
 use memory::FrameAllocator;
 use serial::Serial;
+use state::kernel;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Журнал ядра: пишет одновременно в последовательный порт и на экран.
-struct Log {
-    console: Option<Console>,
-}
-
-impl Write for Log {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        Serial.write_str(s)?;
-        if let Some(console) = self.console.as_mut() {
-            console.write_str(s)?;
-        }
-        Ok(())
-    }
-}
-
-impl Log {
-    fn style(&mut self, scale: usize, color: console::Color) {
-        if let Some(console) = self.console.as_mut() {
-            console.set_style(scale, color);
-        }
-    }
-
-    fn skip(&mut self, pixels: usize) {
-        if let Some(console) = self.console.as_mut() {
-            console.skip(pixels);
-        }
-    }
-}
 
 /// Точка входа: сюда прошивка UEFI передаёт управление.
 #[no_mangle]
@@ -134,7 +113,91 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
     } else {
         let _ = writeln!(log, "[!!] frame allocator self-test failed");
     }
+    let framebuffer_end = boot_info
+        .framebuffer
+        .map(|fb| fb.base as u64 + (fb.stride * fb.height * 4) as u64)
+        .unwrap_or(0);
 
+    if !healthy {
+        fail(log);
+    }
+
+    // Дальше состояние ядра общее для загрузочного кода и обработчиков прерываний.
+    state::init(log, frames);
+
+    // Запасной стек для двойной ошибки, собственные сегменты и таблица прерываний.
+    let Some(emergency_stack) = kernel().frames.allocate_contiguous(4) else { fail_global() };
+    unsafe {
+        gdt::init(emergency_stack + 4 * memory::FRAME_SIZE);
+    }
+
+    let physical_limit = boot_info.memory_map.physical_limit().max(framebuffer_end);
+    let Some((pml4, gibibytes)) = (unsafe { paging::build_kernel_space(&mut kernel().frames, physical_limit) })
+    else {
+        fail_global()
+    };
+    kernel().adopt_address_space(pml4);
+    let _ = writeln!(kernel().log, "[ok] paging: own page tables, {} GiB mapped for the kernel only", gibibytes);
+
+    unsafe {
+        interrupts::init();
+        core::arch::asm!("int3"); // проверяем, что исключения доходят до обработчика
+    }
+    if kernel().breakpoints != 1 {
+        fail_global();
+    }
+    let _ = writeln!(kernel().log, "[ok] interrupts: own GDT and IDT, breakpoint handled, timer at {} Hz", interrupts::TIMER_HZ);
+
+    // Три задачи кольца 3. Права на каналы выданы только тем, кому они нужны.
+    let requests = 1u16 << user::ENDPOINT_REQUESTS;
+    let replies = 1u16 << user::ENDPOINT_REPLIES;
+    let spawned = kernel().spawn_user("ping", user::ping(), requests, replies).is_some()
+        && kernel().spawn_user("pong", user::pong(), replies, requests).is_some()
+        && kernel().spawn_user("rogue", user::rogue(), 0, 0).is_some();
+    if !spawned {
+        fail_global();
+    }
+    let _ = writeln!(kernel().log, "[ok] tasks: ping, pong and rogue started in ring 3, each in its own address space");
+
+    // Загрузочный поток становится задачей простоя: спит, пока не придёт прерывание.
+    arch::enable_interrupts();
+    while !kernel().settled {
+        arch::wait_for_interrupt();
+    }
+    arch::disable_interrupts();
+    report();
+    arch::enable_interrupts();
+    loop {
+        arch::wait_for_interrupt();
+    }
+}
+
+/// Подвести итог самопроверки.
+fn report() {
+    let kernel = kernel();
+    let checks = [
+        (kernel.messages_delivered == 6 && kernel.clean_exits == 1 && kernel.failed_exits == 0, "ipc"),
+        (kernel.sends_denied == 1, "rights"),
+        (kernel.tasks_killed == 1, "isolation"),
+        (kernel.preemptions > 0, "scheduler"),
+    ];
+    let mark = |passed: bool| if passed { "ok" } else { "!!" };
+    let log = &mut kernel.log;
+    let _ = writeln!(log, "[{}] ipc: {} messages delivered between tasks", mark(checks[0].0), kernel.messages_delivered);
+    let _ = writeln!(log, "[{}] rights: {} send without a right denied", mark(checks[1].0), kernel.sends_denied);
+    let _ = writeln!(log, "[{}] isolation: {} faulting task killed, kernel unaffected", mark(checks[2].0), kernel.tasks_killed);
+    let _ = writeln!(
+        log,
+        "[{}] scheduler: {} timer ticks, {} forced task switches",
+        mark(checks[3].0),
+        kernel.ticks,
+        kernel.preemptions
+    );
+    if kernel.unexpected_interrupts > 0 {
+        let _ = writeln!(log, "[--] {} unexpected interrupts ignored", kernel.unexpected_interrupts);
+    }
+
+    let healthy = checks.iter().all(|check| check.0);
     log.skip(24);
     if healthy {
         log.style(2, console::OK);
@@ -143,10 +206,29 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
         log.style(2, console::ACCENT);
         let _ = writeln!(log, "domovoy: boot failed");
     }
+    log.style(2, console::TEXT);
 
     #[cfg(feature = "qemu-exit")]
     arch::qemu_exit(if healthy { 0x10 } else { 0x11 });
+}
 
+/// Остановить загрузку до появления общего состояния ядра.
+fn fail(mut log: Log) -> ! {
+    log.style(2, console::ACCENT);
+    let _ = writeln!(log, "domovoy: boot failed");
+    #[cfg(feature = "qemu-exit")]
+    arch::qemu_exit(0x11);
+    arch::halt_forever()
+}
+
+/// Остановить загрузку, когда журнал уже принадлежит состоянию ядра.
+fn fail_global() -> ! {
+    arch::disable_interrupts();
+    let log = &mut kernel().log;
+    log.style(2, console::ACCENT);
+    let _ = writeln!(log, "domovoy: boot failed");
+    #[cfg(feature = "qemu-exit")]
+    arch::qemu_exit(0x11);
     arch::halt_forever()
 }
 
