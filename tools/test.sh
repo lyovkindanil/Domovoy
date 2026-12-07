@@ -67,6 +67,13 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[hello\] my rights" 40 || true
     type_line "ping 10.0.2.2"
     wait_for "\[shell\] 10.0.2.2 answered" 40 || true
+    # Больше запусков, чем мест в списке задач: система должна возвращать
+    # себе место и память завершённых программ.
+    type_line "mem"
+    type_line "repeat 90 hello"
+    wait_for "\[shell\] started hello 90 times out of 90" 120 || true
+    type_line "mem"
+    sleep 1
     # Программа с диска открывает окно. Пока оно активно, клавиши идут ей.
     type_line "open about"
     wait_for "\[screen\] window About opened" 40 || true
@@ -87,6 +94,9 @@ if wait_for "domovoy: boot ok" 240; then
     # Окно закрыто: клавиши снова идут оболочке.
     type_line "help"
     wait_for "\[shell\] commands: help" 20 || true
+    # Окно закрыто, его программа завершилась: память окна тоже возвращена.
+    type_line "mem"
+    sleep 1
     # Меню «Пуск»: кнопка на панели задач открывает его, щелчок по программе
     # запускает её. Программа затем завершается, не закрыв окно, и служба
     # экрана убирает окно сама.
@@ -145,6 +155,7 @@ expected=(
     "\[about\] window closed, exiting"
     "task 'about' exited with code 0"
     "\[shell\] commands: help, ls"
+    "\[shell\] started hello 90 times out of 90"
     "\[ok\] power: ACPI power off through port"
     "\[clock\] clock read: 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9:]* UTC"
     "\[kernel\] power off requested by 'screen'"
@@ -182,6 +193,14 @@ for line in "${expected[@]}"; do
         missing=1
     fi
 done
+
+# Память до и после 90 запусков программы, а затем после открытия и закрытия
+# окна должна совпадать с точностью до мелочей.
+readarray -t memory < <(grep -a "memory in use" "$LOG" | grep -o "[0-9]* KiB" | grep -o "[0-9]*")
+if [ "${#memory[@]}" -lt 3 ] || [ "$((memory[1] - memory[0]))" -gt 256 ] || [ "$((memory[2] - memory[1]))" -gt 256 ]; then
+    echo "Память не вернулась после запусков программы: ${memory[*]} КиБ." >&2
+    missing=1
+fi
 
 # Текст файла не должен встречаться в образе диска: на диск идёт только шифртекст.
 if grep -aq "DOMOVOY SECRET NOTE\|kept safe\|loaded from the encrypted disk" "$DISK"; then

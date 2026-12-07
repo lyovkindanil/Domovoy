@@ -15,6 +15,9 @@ const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
+/// Наша пометка в записи страницы: кадр принадлежит приложению целиком и
+/// возвращается системе вместе с ним (в отличие от общей памяти и устройств).
+const OWNED: u64 = 1 << 9;
 /// Запрет исполнения кода со страницы.
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -303,7 +306,7 @@ unsafe fn user_entry(pml4: u64, virtual_address: u64, create: bool) -> Option<*m
 pub unsafe fn ensure_user_page(pml4: u64, virtual_address: u64, writable: bool, executable: bool) -> Option<u64> {
     let entry = user_entry(pml4, virtual_address, true)?;
     if *entry & PRESENT == 0 {
-        *entry = frames().allocate_zeroed()? | PRESENT | USER | NO_EXECUTE;
+        *entry = frames().allocate_zeroed()? | PRESENT | USER | NO_EXECUTE | OWNED;
     }
     if writable {
         *entry |= WRITABLE;
@@ -329,6 +332,47 @@ pub unsafe fn map_user_frame(pml4: u64, virtual_address: u64, frame: u64) -> Opt
     }
     *entry = frame | PRESENT | WRITABLE | USER | NO_EXECUTE;
     Some(())
+}
+
+/// Убрать страницу из адресного пространства приложения. Кадр остаётся у
+/// того, кто его выдал.
+///
+/// # Safety
+/// `pml4` создан `new_user_space` и сейчас действует на этом процессоре.
+pub unsafe fn unmap_user_page(pml4: u64, virtual_address: u64) {
+    if let Some(entry) = user_entry(pml4, virtual_address, false) {
+        *entry = 0;
+        crate::arch::flush_page(virtual_address);
+    }
+}
+
+/// Вернуть системе адресное пространство завершённого приложения: его
+/// собственные страницы и все таблицы нижней половины.
+///
+/// # Safety
+/// `pml4` создан `new_user_space` и больше не действует ни на одном процессоре.
+pub unsafe fn free_user_space(pml4: u64) {
+    // Обходим три уровня таблиц; на последнем лежат записи страниц.
+    unsafe fn free_level(physical: u64, level: u64) {
+        for &entry in (*table(physical)).iter() {
+            if entry & PRESENT == 0 || entry & HUGE != 0 {
+                continue;
+            }
+            if level > 0 {
+                free_level(entry & ADDRESS_MASK, level - 1);
+            } else if entry & OWNED != 0 {
+                frames().free(entry & ADDRESS_MASK);
+            }
+        }
+        frames().free(physical);
+    }
+    for slot in 0..256 {
+        let entry = (*table(pml4))[slot];
+        if entry & PRESENT != 0 {
+            free_level(entry & ADDRESS_MASK, 2);
+        }
+    }
+    frames().free(pml4);
 }
 
 /// Кадр, в который отображена страница приложения, если она отображена.

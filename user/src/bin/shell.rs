@@ -22,6 +22,8 @@ const NAME: usize = 48;
 
 struct Shell {
     shared: &'static mut [u8],
+    /// Собственный канал оболочки: по нему она ждёт по таймеру.
+    ticks: u64,
 }
 
 impl Shell {
@@ -95,6 +97,31 @@ impl Shell {
         }
     }
 
+    /// Запустить программу много раз подряд: так проверяется, что система
+    /// возвращает себе память и место завершённых программ.
+    fn repeat(&mut self, arguments: &str) {
+        let Some((count, name)) = arguments.split_once(' ') else {
+            say!("usage: repeat COUNT NAME");
+            return;
+        };
+        let count = count.parse::<u32>().unwrap_or(0).min(1000);
+        let Some(size) = self.request(files::READ, 0, name.trim()) else {
+            say!("no such program: {}", name);
+            return;
+        };
+        self.shared.copy_within(files::DATA..files::DATA + size as usize, 0);
+        let mut started = 0;
+        for _ in 0..count {
+            if spawn_image(LAUNCHER, BUFFER, size, name.trim(), NONE).is_some() {
+                started += 1;
+            }
+            // Даём программе отработать и завершиться.
+            timer(self.ticks, 3);
+            receive(self.ticks);
+        }
+        say!("started {} {} times out of {}", name.trim(), started, count);
+    }
+
     /// Проверить связь с узлом по адресу вида 10.0.2.2.
     fn ping(&mut self, text: &str) {
         let mut address = 0u64;
@@ -125,7 +152,7 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, ping A.B.C.D"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, ping A.B.C.D"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
@@ -135,6 +162,8 @@ impl Shell {
             "run" => self.run(rest, NONE),
             "open" => self.run(rest, WINDOWS),
             "ping" => self.ping(rest),
+            "repeat" => self.repeat(rest),
+            "mem" => say!("memory in use: {} KiB", memory_in_use()),
             _ => say!("unknown command: {} (try help)", command),
         }
     }
@@ -143,7 +172,8 @@ impl Shell {
 #[no_mangle]
 pub fn main() -> u64 {
     let Some(buffer) = memory_map(BUFFER) else { return 1 };
-    let mut shell = Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) } };
+    let Some(ticks) = endpoint_create() else { return 1 };
+    let mut shell = Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, ticks };
     say!("ready, type help and press enter");
 
     let mut line = [0u8; 96];

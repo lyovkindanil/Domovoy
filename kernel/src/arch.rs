@@ -132,6 +132,11 @@ pub fn flush_address_translation() {
     unsafe { write_cr3(read_cr3()) };
 }
 
+/// Заставить процессор забыть перевод одного адреса: страницу убрали.
+pub fn flush_page(address: u64) {
+    unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+}
+
 /// Прочитать из порта ввода-вывода значение шириной 1, 2 или 4 байта.
 pub fn port_read(port: u16, width: u64) -> u32 {
     let value: u32;

@@ -83,6 +83,8 @@ const SYS_MEMORY_SIZE: u64 = 29;
 const SYS_RIGHT_DROP: u64 = 30;
 const SYS_RIGHT_CHECK: u64 = 31;
 const SYS_POWER_OFF: u64 = 32;
+const SYS_MEMORY_UNMAP: u64 = 33;
+const SYS_MEMORY_INFO: u64 = 34;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -189,6 +191,17 @@ pub fn drop_right(right: u64) -> bool {
 /// Выключить компьютер. Возвращается, только если это не удалось.
 pub fn power_off(power: u64) -> bool {
     syscall(SYS_POWER_OFF, power, 0, 0, 0).0 == 0
+}
+
+/// Убрать участок общей памяти из своей области. Обращаться к его адресу
+/// после этого нельзя.
+pub fn memory_unmap(memory: u64) -> bool {
+    syscall(SYS_MEMORY_UNMAP, memory, 0, 0, 0).0 == 0
+}
+
+/// Сколько памяти занято во всей системе, в килобайтах.
+pub fn memory_in_use() -> u64 {
+    syscall(SYS_MEMORY_INFO, 0, 0, 0, 0).1 * 4
 }
 
 /// Сколько страниц в участке общей памяти.

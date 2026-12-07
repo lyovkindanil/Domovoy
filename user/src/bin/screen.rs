@@ -563,6 +563,9 @@ impl Desktop {
         let Some(window) = self.windows[index].take() else { return };
         post(window.events, screen::event::CLOSED);
         drop_right(window.events);
+        // Память окна больше не нужна: убираем её из своей области и
+        // отказываемся от права, чтобы система могла её освободить.
+        memory_unmap(window.memory);
         drop_right(window.memory);
         if let Some(place) = self.order[..self.shown].iter().position(|&shown| shown == index) {
             self.order.copy_within(place + 1..self.shown, place);

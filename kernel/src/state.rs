@@ -64,6 +64,8 @@ const SYSCALL_MEMORY_SIZE: u64 = 29;
 const SYSCALL_RIGHT_DROP: u64 = 30;
 const SYSCALL_RIGHT_CHECK: u64 = 31;
 const SYSCALL_POWER_OFF: u64 = 32;
+const SYSCALL_MEMORY_UNMAP: u64 = 33;
+const SYSCALL_MEMORY_INFO: u64 = 34;
 /// Сколько сообщений, отправленных без ожидания, может лежать в канале.
 const POST_QUEUE_LENGTH: usize = 64;
 const SYSCALL_INTERRUPT_DONE: u64 = 21;
@@ -217,7 +219,10 @@ enum TaskState {
     AwaitingEvent,
     /// Драйвер ждёт прерывания от своего устройства.
     AwaitingInterrupt(usize),
+    /// Завершилась; её память ещё не возвращена системе.
     Dead,
+    /// Место в списке задач свободно.
+    Free,
 }
 
 struct Task {
@@ -240,6 +245,16 @@ struct Task {
     outgoing_badge: u32,
     /// До какого тика задача идёт вне очереди (по подсказке ИИ).
     boosted_until: u64,
+    /// Участки общей памяти, отображённые в адресное пространство задачи.
+    mapped: Vec<usize>,
+}
+
+/// Участок общей памяти.
+struct Shared {
+    /// Его кадры; они не обязаны идти в памяти подряд.
+    frames: Vec<u64>,
+    /// В скольких адресных пространствах он отображён.
+    maps: usize,
 }
 
 /// Почему обращение по номеру права отклонено.
@@ -256,8 +271,10 @@ pub struct Kernel {
     pub kernel_address_space: u64,
     tasks: Vec<Task>,
     endpoints: Vec<Endpoint>,
-    /// Участки общей памяти: физический адрес и число страниц.
-    shared_memories: Vec<(u64, u64)>,
+    /// Участки общей памяти; освободившиеся места используются заново.
+    shared_memories: Vec<Option<Shared>>,
+    /// Стеки ядра завершённых задач: их получают новые задачи.
+    free_stacks: Vec<u64>,
     events: VecDeque<u64>,
     /// Какая задача выполняется на каждом процессоре.
     current: [usize; MAX_CPUS],
@@ -319,6 +336,7 @@ pub fn init(log: Log) {
         outgoing_right: None,
             outgoing_badge: 0,
         boosted_until: 0,
+        mapped: Vec::new(),
     };
     let mut tasks = Vec::new();
     tasks.push(idle);
@@ -328,6 +346,7 @@ pub fn init(log: Log) {
         tasks,
         endpoints: Vec::new(),
         shared_memories: Vec::new(),
+        free_stacks: Vec::new(),
         events: VecDeque::new(),
         current: [0; MAX_CPUS],
         cpu: 0,
@@ -402,6 +421,7 @@ impl Kernel {
             outgoing_right: None,
             outgoing_badge: 0,
             boosted_until: 0,
+            mapped: Vec::new(),
         });
         self.current[self.cpus] = self.cpus;
         self.cpus += 1;
@@ -425,20 +445,31 @@ impl Kernel {
 
     /// Создать задачу кольца 3 из образа программы (файла ELF).
     fn spawn_image(&mut self, name: String, image: &[u8], rights: Vec<Option<Right>>, may_spawn: bool) -> Option<usize> {
-        if self.tasks.len() >= MAX_TASKS {
+        // Место в списке задач: освободившееся или новое.
+        let slot = self.tasks.iter().position(|task| task.state == TaskState::Free);
+        if slot.is_none() && self.tasks.len() >= MAX_TASKS {
             return None;
         }
-        let (frame, kernel_stack_top, address_space) = unsafe {
-            let address_space = paging::new_user_space(self.kernel_address_space)?;
-            let entry = loader::load(address_space, image)?;
-            for page in 0..USER_STACK_PAGES {
-                paging::ensure_user_page(address_space, USER_STACK_ADDRESS + page * FRAME_SIZE, true, false)?;
-            }
-
-            // У каждой задачи свой стек ядра: на нём лежит её кадр прерывания.
-            let kernel_stack = phys_to_virt(frames().allocate_contiguous(KERNEL_STACK_FRAMES)?);
-            let kernel_stack_top = kernel_stack + KERNEL_STACK_FRAMES * FRAME_SIZE;
-
+        let address_space = unsafe { paging::new_user_space(self.kernel_address_space)? };
+        let loaded = unsafe {
+            loader::load(address_space, image).filter(|_| {
+                (0..USER_STACK_PAGES).all(|page| {
+                    paging::ensure_user_page(address_space, USER_STACK_ADDRESS + page * FRAME_SIZE, true, false).is_some()
+                })
+            })
+        };
+        // У каждой задачи свой стек ядра: на нём лежит её кадр прерывания.
+        let stack = self.free_stacks.pop().or_else(|| {
+            let stack = phys_to_virt(frames().allocate_contiguous(KERNEL_STACK_FRAMES)?);
+            Some(stack + KERNEL_STACK_FRAMES * FRAME_SIZE)
+        });
+        let (Some(entry), Some(kernel_stack_top)) = (loaded, stack) else {
+            // Не получилось: возвращаем всё, что успели занять.
+            unsafe { paging::free_user_space(address_space) };
+            self.free_stacks.extend(stack);
+            return None;
+        };
+        let frame = unsafe {
             // Готовим кадр так, будто задачу прервали перед её первой командой.
             let frame = (kernel_stack_top - size_of::<TrapFrame>() as u64) as *mut TrapFrame;
             core::ptr::write_bytes(frame as *mut u8, 0, size_of::<TrapFrame>());
@@ -451,9 +482,9 @@ impl Kernel {
             // Как после команды call: стек выровнен на 16 байт минус адрес возврата.
             trap.rsp = USER_STACK_ADDRESS + USER_STACK_PAGES * FRAME_SIZE - 8;
             trap.ss = gdt::USER_DATA as u64;
-            (frame, kernel_stack_top, address_space)
+            frame
         };
-        self.tasks.push(Task {
+        let task = Task {
             state: TaskState::Ready,
             name,
             frame,
@@ -465,10 +496,56 @@ impl Kernel {
             outgoing_right: None,
             outgoing_badge: 0,
             boosted_until: 0,
-        });
-        let id = self.tasks.len() - 1;
+            mapped: Vec::new(),
+        };
+        let id = match slot {
+            Some(slot) => {
+                self.tasks[slot] = task;
+                slot
+            }
+            None => {
+                self.tasks.push(task);
+                self.tasks.len() - 1
+            }
+        };
         self.publish(EVENT_TASK_STARTED, id);
         Some(id)
+    }
+
+    /// Вернуть системе память завершённых задач. Задача, которая завершилась
+    /// на каком-то процессоре, к этому моменту уже не занимает ни его, ни
+    /// свой стек ядра: процессор сменил задачу и вышел из ядра.
+    fn reap(&mut self) {
+        for index in self.cpus..self.tasks.len() {
+            if self.tasks[index].state != TaskState::Dead || self.current[..self.cpus].contains(&index) {
+                continue;
+            }
+            unsafe { paging::free_user_space(self.tasks[index].address_space) };
+            self.free_stacks.push(self.tasks[index].kernel_stack_top);
+            for memory in core::mem::take(&mut self.tasks[index].mapped) {
+                if let Some(shared) = self.shared_memories[memory].as_mut() {
+                    shared.maps -= 1;
+                }
+                self.free_memory_if_unused(memory);
+            }
+            self.tasks[index].state = TaskState::Free;
+        }
+    }
+
+    /// Освободить участок общей памяти, если на него не осталось прав и он
+    /// нигде не отображён.
+    fn free_memory_if_unused(&mut self, index: usize) {
+        let wanted = |right: &Right| right.object == Object::Memory { index };
+        let held = self.tasks.iter().any(|task| {
+            task.rights.iter().flatten().any(wanted) || task.outgoing_right.as_ref().is_some_and(wanted)
+        });
+        let queued = self.endpoints.iter().any(|endpoint| endpoint.queue.iter().any(|entry| entry.2.as_ref().is_some_and(wanted)));
+        if held || queued || self.shared_memories[index].as_ref().is_none_or(|shared| shared.maps > 0) {
+            return;
+        }
+        for frame in self.shared_memories[index].take().map(|shared| shared.frames).unwrap_or_default() {
+            frames().free(frame);
+        }
     }
 
     /// Выбрать следующую задачу и переключиться на неё. Задачи с действующей
@@ -506,6 +583,7 @@ impl Kernel {
 
     pub fn on_timer_tick(&mut self) {
         if self.cpu == 0 {
+            self.reap();
             self.ticks += 1; // время считает первый процессор
             for index in 0..self.endpoints.len() {
                 let endpoint = &mut self.endpoints[index];
@@ -614,6 +692,12 @@ impl Kernel {
             SYSCALL_LOG => self.syscall_log(trap),
             SYSCALL_SEND | SYSCALL_SEND_RIGHT => self.syscall_send(trap),
             SYSCALL_POST => self.syscall_post(trap),
+            SYSCALL_MEMORY_UNMAP => self.syscall_memory_unmap(trap),
+            SYSCALL_MEMORY_INFO => {
+                // Сколько памяти занято, в кадрах по 4 КиБ.
+                trap.rax = 0;
+                trap.rdx = frames().allocated_frames();
+            }
             SYSCALL_POWER_OFF => {
                 // Выключить компьютер. Если получилось, вызов не возвращается.
                 let allowed = matches!(self.right(trap.rdi, RIGHT_SEND), Ok(Object::Power));
@@ -632,7 +716,7 @@ impl Kernel {
                 // Сколько страниц в участке общей памяти: получатель чужой
                 // памяти проверяет это, прежде чем ей пользоваться.
                 let pages = match self.right(trap.rdi, RIGHT_RECEIVE) {
-                    Ok(Object::Memory { index }) => Some(self.shared_memories[index].1),
+                    Ok(Object::Memory { index }) => self.shared_memories[index].as_ref().map(|shared| shared.frames.len() as u64),
                     _ => None,
                 };
                 Self::finish(trap, pages);
@@ -643,7 +727,7 @@ impl Kernel {
                 let dropped = rights.get_mut(trap.rdi as usize).and_then(|slot| slot.take());
                 trap.rax = if dropped.is_some() { 0 } else { DENIED };
                 if let Some(right) = dropped {
-                    self.close_if_orphaned(right);
+                    self.right_gone(right);
                 }
             }
             SYSCALL_RIGHT_CHECK => {
@@ -916,7 +1000,7 @@ impl Kernel {
         self.endpoints[index].generation += 1;
         self.endpoints[index].notes = 0;
         self.endpoints[index].timer_at = 0;
-        self.endpoints[index].queue.clear();
+        let queued: Vec<Right> = self.endpoints[index].queue.drain(..).filter_map(|entry| entry.2).collect();
         let mut refused = 0;
         for task in self.tasks.iter_mut() {
             if task.state == TaskState::Sending(index) || task.state == TaskState::Receiving(index) {
@@ -925,6 +1009,9 @@ impl Kernel {
                 refused += 1;
             }
         }
+        for right in queued {
+            self.right_gone(right);
+        }
         refused
     }
 
@@ -932,21 +1019,24 @@ impl Kernel {
     fn release_rights(&mut self, task: usize) {
         self.tasks[task].outgoing_right = None;
         for right in core::mem::take(&mut self.tasks[task].rights).into_iter().flatten() {
-            self.close_if_orphaned(right);
+            self.right_gone(right);
         }
     }
 
-    /// Права больше нет. Если это было последнее право читать из канала,
-    /// канал закрывается: писать в него уже некому, и те, кто держит право
+    /// Права больше нет. Общая память без прав и отображений освобождается.
+    /// Если это было последнее право читать из канала, канал закрывается: писать в него уже некому, и те, кто держит право
     /// на отправку, узнают об этом по отказу.
-    fn close_if_orphaned(&mut self, gone: Right) {
+    fn right_gone(&mut self, gone: Right) {
+        if let Object::Memory { index } = gone.object {
+            self.free_memory_if_unused(index);
+        }
         let Object::Endpoint { index, generation } = gone.object else { return };
         let endpoint = &self.endpoints[index];
         if gone.allowed & RIGHT_RECEIVE == 0 || !endpoint.alive || endpoint.generation != generation {
             return;
         }
         let reads = |right: &Right| right.object == gone.object && right.allowed & RIGHT_RECEIVE != 0;
-        let held = self.tasks.iter().filter(|task| task.state != TaskState::Dead).any(|task| {
+        let held = self.tasks.iter().any(|task| {
             task.rights.iter().flatten().any(reads) || task.outgoing_right.as_ref().is_some_and(reads)
         });
         let queued = self.endpoints.iter().any(|endpoint| endpoint.queue.iter().any(|entry| entry.2.as_ref().is_some_and(reads)));
@@ -1015,7 +1105,7 @@ impl Kernel {
         let (target, ticks) = (trap.rsi as usize, trap.rdx);
         let acceptable = target >= self.cpus
             && ticks <= MAX_BOOST_TICKS
-            && self.tasks.get(target).is_some_and(|task| task.state != TaskState::Dead);
+            && self.tasks.get(target).is_some_and(|task| task.state != TaskState::Dead && task.state != TaskState::Free);
         if acceptable {
             self.tasks[target].boosted_until = self.ticks + ticks;
             self.hints_accepted += 1;
@@ -1126,13 +1216,36 @@ impl Kernel {
     /// программам при запуске; каждая отображает участок к себе сама.
     fn syscall_memory_create(&mut self, trap: &mut TrapFrame) {
         let pages = trap.rdi;
+        let free = self.shared_memories.iter().position(|shared| shared.is_none());
+        let room = free.is_some() || self.shared_memories.len() < MAX_SHARED_MEMORIES;
         let mut number = None;
-        if (1..=MAX_SHARED_PAGES).contains(&pages) && self.shared_memories.len() < MAX_SHARED_MEMORIES {
-            if let Some(physical) = frames().allocate_contiguous(pages) {
-                unsafe { core::ptr::write_bytes(phys_to_virt(physical) as *mut u8, 0, (pages * FRAME_SIZE) as usize) };
-                self.shared_memories.push((physical, pages));
-                let object = Object::Memory { index: self.shared_memories.len() - 1 };
-                number = self.add_right(Right { object, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 });
+        if (1..=MAX_SHARED_PAGES).contains(&pages) && room {
+            // Кадры берутся по одному: так в дело идёт и возвращённая память.
+            let mut taken = Vec::new();
+            while (taken.len() as u64) < pages {
+                match frames().allocate_zeroed() {
+                    Some(frame) => taken.push(frame),
+                    None => break,
+                }
+            }
+            if taken.len() as u64 == pages {
+                let shared = Some(Shared { frames: taken, maps: 0 });
+                let index = match free {
+                    Some(index) => {
+                        self.shared_memories[index] = shared;
+                        index
+                    }
+                    None => {
+                        self.shared_memories.push(shared);
+                        self.shared_memories.len() - 1
+                    }
+                };
+                number = self.add_right(Right { object: Object::Memory { index }, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 });
+                if number.is_none() {
+                    self.free_memory_if_unused(index);
+                }
+            } else {
+                taken.into_iter().for_each(|frame| frames().free(frame));
             }
         }
         Self::finish(trap, number);
@@ -1144,14 +1257,46 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         };
-        let (physical, pages) = self.shared_memories[index];
-        let space = self.tasks[self.current[self.cpu]].address_space;
+        let me = self.current[self.cpu];
+        let space = self.tasks[me].address_space;
         let address = SHARED_MEMORY_BASE + index as u64 * SHARED_MEMORY_STEP;
-        let mapped = (0..pages).all(|page| unsafe {
-            let (place, frame) = (address + page * FRAME_SIZE, physical + page * FRAME_SIZE);
+        let Some(shared) = self.shared_memories[index].as_mut() else {
+            trap.rax = DENIED;
+            return;
+        };
+        let mapped = shared.frames.iter().enumerate().all(|(page, &frame)| unsafe {
+            let place = address + page as u64 * FRAME_SIZE;
             paging::user_frame(space, place) == Some(frame) || paging::map_user_frame(space, place, frame).is_some()
         });
+        if mapped && !self.tasks[me].mapped.contains(&index) {
+            shared.maps += 1;
+            self.tasks[me].mapped.push(index);
+        }
         Self::finish(trap, mapped.then_some(address));
+    }
+
+    /// Убрать участок общей памяти из своей области. Когда участок нигде не
+    /// отображён и прав на него не осталось, его память возвращается системе.
+    fn syscall_memory_unmap(&mut self, trap: &mut TrapFrame) {
+        let me = self.current[self.cpu];
+        let place = match self.right(trap.rdi, RIGHT_RECEIVE) {
+            Ok(Object::Memory { index }) => self.tasks[me].mapped.iter().position(|&mapped| mapped == index).map(|place| (index, place)),
+            _ => None,
+        };
+        let Some((index, place)) = place else {
+            trap.rax = DENIED;
+            return;
+        };
+        self.tasks[me].mapped.swap_remove(place);
+        let space = self.tasks[me].address_space;
+        if let Some(shared) = self.shared_memories[index].as_mut() {
+            shared.maps -= 1;
+            let address = SHARED_MEMORY_BASE + index as u64 * SHARED_MEMORY_STEP;
+            for page in 0..shared.frames.len() as u64 {
+                unsafe { paging::unmap_user_page(space, address + page * FRAME_SIZE) };
+            }
+        }
+        trap.rax = 0;
     }
 
     /// Запустить программу, образ которой лежит в общей памяти (обычно его
@@ -1160,13 +1305,14 @@ impl Kernel {
         let (length, name_address, name_length, passed) = (trap.rdx, trap.r10, trap.r8, trap.r9);
         let launcher = matches!(self.right(trap.rdi, RIGHT_SEND), Ok(Object::Launcher));
         let memory = match self.right(trap.rsi, RIGHT_RECEIVE) {
-            Ok(Object::Memory { index }) if launcher => Some(self.shared_memories[index]),
+            Ok(Object::Memory { index }) if launcher => self.shared_memories[index].as_ref().map(|shared| shared.frames.clone()),
             _ => None,
         };
         let me = self.current[self.cpu];
         let space = self.tasks[me].address_space;
         let right = self.tasks[me].rights.get(passed as usize).copied().flatten();
-        let started = memory.and_then(|(physical, pages)| {
+        let started = memory.and_then(|memory| {
+            let pages = memory.len() as u64;
             let name_ok = (1..=MAX_NAME_LENGTH).contains(&name_length)
                 && unsafe { paging::user_range_mapped(space, name_address, name_length) };
             if !name_ok || length > pages * FRAME_SIZE || (passed != DENIED && right.is_none()) {
@@ -1178,7 +1324,11 @@ impl Kernel {
             }
             let name = String::from(core::str::from_utf8(name).ok()?);
             // Копия образа: пока ядро его разбирает, программа не должна его менять.
-            let image = unsafe { core::slice::from_raw_parts(phys_to_virt(physical) as *const u8, length as usize) }.to_vec();
+            let mut image = Vec::with_capacity(length as usize);
+            for frame in memory {
+                let rest = (length as usize - image.len()).min(FRAME_SIZE as usize);
+                image.extend_from_slice(unsafe { core::slice::from_raw_parts(phys_to_virt(frame) as *const u8, rest) });
+            }
             self.spawn_image(name, &image, alloc::vec![right], false)
         });
         Self::finish(trap, started.map(|id| id as u64));
