@@ -37,7 +37,6 @@ pub mod program {
     pub const SHELL: u64 = 10;
     pub const NET: u64 = 11;
     pub const SCREEN: u64 = 12;
-    pub const ABOUT: u64 = 13;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -76,6 +75,10 @@ const SYS_TIME: u64 = 23;
 const SYS_SCREEN_TAKE: u64 = 24;
 const SYS_LOG_BIND: u64 = 25;
 const SYS_LOG_READ: u64 = 26;
+const SYS_SEND_RIGHT: u64 = 27;
+const SYS_POST: u64 = 28;
+const SYS_MEMORY_SIZE: u64 = 29;
+const SYS_RIGHT_DROP: u64 = 30;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -100,8 +103,8 @@ fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64
             in("rsi") b,
             inlateout("rdx") c => value,
             in("r10") d,
-            in("r8") e,
-            in("r9") f,
+            inlateout("r8") e => _,
+            inlateout("r9") f => _,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
@@ -116,6 +119,61 @@ fn value(result: (u64, u64)) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Сообщение из канала: слово, переданное с ним право и метка отправителя.
+pub struct Message {
+    pub word: u64,
+    /// Номер права, которое пришло вместе с сообщением.
+    pub right: Option<u64>,
+    /// Метка права, по которому сообщение отправлено; ноль — без метки.
+    pub badge: u64,
+}
+
+/// Дождаться сообщения из канала вместе с правом и меткой отправителя.
+pub fn receive_message(right: u64) -> Option<Message> {
+    let (status, word, passed, badge): (u64, u64, u64, u64);
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") SYS_RECEIVE => status,
+            in("rdi") right,
+            lateout("rdx") word,
+            lateout("r8") passed,
+            lateout("r9") badge,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    (status == 0).then_some(Message { word, right: (passed != NONE).then_some(passed), badge })
+}
+
+/// Отправить слово в канал вместе с копией одного из своих прав.
+pub fn send_right(right: u64, word: u64, passed: u64) -> bool {
+    syscall(SYS_SEND_RIGHT, right, word, passed, 0).0 == 0
+}
+
+/// Отправить слово в канал, не дожидаясь получателя. Отказ, если очередь
+/// канала полна.
+pub fn post(right: u64, word: u64) -> bool {
+    syscall(SYS_POST, right, word, 0, 0).0 == 0
+}
+
+/// Новое право на тот же канал с меткой: получатель увидит её у каждого
+/// сообщения, отправленного по этому праву. Метку нельзя снять или сменить.
+pub fn derive_badged(right: u64, allowed: u64, badge: u64) -> Option<u64> {
+    value(syscall(SYS_DERIVE, right, allowed, badge, 0))
+}
+
+/// Отказаться от права: его номер освобождается.
+pub fn drop_right(right: u64) -> bool {
+    syscall(SYS_RIGHT_DROP, right, 0, 0, 0).0 == 0
+}
+
+/// Сколько страниц в участке общей памяти.
+pub fn memory_size(memory: u64) -> Option<u64> {
+    value(syscall(SYS_MEMORY_SIZE, memory, 0, 0, 0))
 }
 
 /// Записать строку в журнал системы.
@@ -245,19 +303,84 @@ pub mod note {
     pub const LOG: u64 = 4;
 }
 
-/// Как программы разговаривают со службой экрана. Всё идёт словами в её канал:
-/// обычные слова — набранные символы, слова с признаком — остальное.
+/// Как программы разговаривают со службой экрана. Всё идёт словами в её
+/// канал: вид сообщения — признак в старших битах. Служба отвечает и
+/// сообщает о событиях в канал программы, не дожидаясь её.
 pub mod screen {
-    /// Движение мыши: смещение по горизонтали в битах 0–15, по вертикали в
-    /// битах 16–31 (оба со знаком, вниз — плюс), кнопки в битах 32–34.
+    use crate::draw::Surface;
+    use crate::*;
+
+    /// Метка права драйвера клавиатуры и мыши: нажатия и движения служба
+    /// экрана принимает только от него.
+    pub const BADGE_INPUT: u64 = 1;
+    /// Метка права обычных программ.
+    pub const BADGE_CLIENT: u64 = 2;
+
+    /// От драйвера. Движение мыши: смещение по горизонтали в битах 0–15, по
+    /// вертикали в битах 16–31 (оба со знаком, вниз — плюс), кнопки в 32–34.
+    /// Слова без признаков от драйвера — набранные символы.
     pub const POINTER: u64 = 1 << 40;
-    /// Программа перерисовала своё окно; номер окна в младших битах.
+    /// Программа перерисовала своё окно; номер окна в битах 32–39.
     pub const DAMAGE: u64 = 1 << 41;
-    /// Размеры окна программы `about` в точках.
-    pub const ABOUT_WIDTH: usize = 360;
-    pub const ABOUT_HEIGHT: usize = 196;
-    pub const ABOUT_PAGES: u64 = ((ABOUT_WIDTH * ABOUT_HEIGHT * 4 + 4095) / 4096) as u64;
-    pub const ABOUT_WINDOW: u64 = 1;
+    /// Программа просит окно. С сообщением приходит право писать в канал
+    /// программы: туда придёт номер окна и затем его события.
+    pub const OPEN: u64 = 1 << 42;
+    /// Программа отдаёт память окна: с сообщением приходит право на неё.
+    /// Ширина в битах 0–15, высота в 16–31, номер окна в 32–39. Сразу за
+    /// точками в памяти лежит заголовок окна.
+    pub const SURFACE: u64 = 1 << 43;
+    pub const TITLE_LENGTH: usize = 32;
+
+    /// Что служба экрана пишет в канал программы.
+    pub mod event {
+        /// Окно заведено; его номер в младших битах.
+        pub const OPENED: u64 = 1 << 40;
+        /// Окно завести нельзя: их слишком много.
+        pub const REFUSED: u64 = 1 << 41;
+        /// В активном окне нажата клавиша; символ в младших битах.
+        pub const KEY: u64 = 1 << 42;
+        /// Пользователь закрыл окно. Оно уже убрано с экрана.
+        pub const CLOSED: u64 = 1 << 43;
+        /// Щелчок мышью внутри окна: место в битах 0–15 и 16–31.
+        pub const CLICK: u64 = 1 << 44;
+    }
+
+    /// Окно программы на экране.
+    pub struct Window {
+        /// Содержимое окна: программа рисует здесь.
+        pub surface: Surface,
+        /// Канал, в который приходят события окна (и можно завести таймер).
+        pub events: u64,
+        screen: u64,
+        number: u64,
+    }
+
+    impl Window {
+        /// Попросить у службы экрана окно с таким заголовком и размером.
+        pub fn open(screen: u64, title: &str, width: usize, height: usize) -> Option<Window> {
+            let events = endpoint_create()?;
+            let reply_to = derive(events, rights::SEND)?;
+            let asked = send_right(screen, OPEN, reply_to);
+            drop_right(reply_to);
+            let reply = if asked { receive(events)? } else { return None };
+            if reply & event::OPENED == 0 {
+                return None;
+            }
+            let number = reply & 0xFF;
+            let bytes = width * height * 4;
+            let memory = memory_create(((bytes + TITLE_LENGTH + 4095) / 4096) as u64)?;
+            let pixels = memory_map(memory)?;
+            let title = &title.as_bytes()[..title.len().min(TITLE_LENGTH - 1)];
+            unsafe { core::ptr::copy_nonoverlapping(title.as_ptr(), pixels.add(bytes), title.len()) };
+            let shown = send_right(screen, SURFACE | number << 32 | (height as u64) << 16 | width as u64, memory);
+            shown.then_some(Window { surface: Surface::new(pixels as *mut u32, width, height), events, screen, number })
+        }
+
+        /// Сообщить, что содержимое окна изменилось и его пора показать.
+        pub fn show(&self) -> bool {
+            send(self.screen, DAMAGE | self.number << 32)
+        }
+    }
 }
 
 /// Экран, отданный службе экрана.

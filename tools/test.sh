@@ -63,8 +63,14 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[hello\] my rights" 40 || true
     type_line "ping 10.0.2.2"
     wait_for "\[shell\] 10.0.2.2 answered" 40 || true
+    # Программа с диска открывает окно. Пока оно активно, клавиши идут ей.
+    type_line "open about"
+    wait_for "\[screen\] window About opened" 40 || true
+    monitor "sendkey k"
+    wait_for "\[about\] key k" 20 || true
     # Мышь: щелчок по окну терминала делает его активным, кнопка на панели
-    # задач возвращает наверх окно About, затем его тащат за заголовок.
+    # задач возвращает наверх окно About, затем его тащат за заголовок и
+    # закрывают кнопкой в углу.
     monitor "mouse_move -100 0" "mouse_move -100 0" "mouse_move -100 0" "mouse_button 1" "mouse_button 0"
     wait_for "active window: Terminal" 20 || true
     monitor "mouse_move 0 94" "mouse_move 0 94" "mouse_move 0 94" "mouse_move 0 94" "mouse_button 1" "mouse_button 0"
@@ -72,6 +78,11 @@ if wait_for "domovoy: boot ok" 240; then
     monitor "mouse_move 92 -110" "mouse_move 92 -110" "mouse_move 92 -110" "mouse_move 92 -110" \
         "mouse_move 92 -110" "mouse_move 92 -110" "mouse_button 1" "mouse_move -60 60" "mouse_move -60 60" "mouse_button 0"
     wait_for "window About placed" 20 || true
+    monitor "mouse_move 100 0" "mouse_move 100 0" "mouse_move 100 0" "mouse_button 1" "mouse_button 0"
+    wait_for "task 'about' exited" 20 || true
+    # Окно закрыто: клавиши снова идут оболочке.
+    type_line "help"
+    wait_for "\[shell\] commands: help" 20 || true
 fi
 monitor "quit" 2>/dev/null || true
 wait "$QEMU" 2>/dev/null || true
@@ -90,10 +101,16 @@ expected=(
     "task 'init' exited with code 0"
     "\[screen\] desktop ready"
     "\[keyboard\] ready, waiting for keys and mouse"
-    "\[about\] window drawn"
+    "\[shell\] started about from disk"
+    "\[screen\] window About opened, 360x196"
+    "\[about\] key k"
     "\[screen\] active window: Terminal"
     "\[screen\] active window: About"
     "\[screen\] window About placed at 7[0-9][0-9], 2[0-9][0-9]"
+    "\[screen\] window About closed"
+    "\[about\] window closed, exiting"
+    "task 'about' exited with code 0"
+    "\[shell\] commands: help, ls"
     "\[pci\] port outside the granted range: denied"
     "\[pci\] [0-9]* devices found"
     "\[shell\]   hello ([0-9]* bytes)"

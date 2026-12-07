@@ -35,7 +35,8 @@ make_disk() {
     fi
     # Программы, которых нет в образе ядра: они лежат на диске файлами.
     (cd "$ROOT/tools/install" && cargo run --quiet --release -- \
-        "$DISK" "hello=$ROOT/user/target/x86_64-unknown-none/release/hello")
+        "$DISK" "hello=$ROOT/user/target/x86_64-unknown-none/release/hello" \
+        "about=$ROOT/user/target/x86_64-unknown-none/release/about")
 }
 
 # build_kernel [дополнительные аргументы cargo]

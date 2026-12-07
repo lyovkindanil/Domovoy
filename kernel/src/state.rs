@@ -58,6 +58,12 @@ const SYSCALL_SPAWN_IMAGE: u64 = 19;
 const MAX_NAME_LENGTH: u64 = 16;
 const MAX_PASSED_RIGHTS: u64 = 16;
 const SYSCALL_INTERRUPT_BIND: u64 = 20;
+const SYSCALL_SEND_RIGHT: u64 = 27;
+const SYSCALL_POST: u64 = 28;
+const SYSCALL_MEMORY_SIZE: u64 = 29;
+const SYSCALL_RIGHT_DROP: u64 = 30;
+/// Сколько сообщений, отправленных без ожидания, может лежать в канале.
+const POST_QUEUE_LENGTH: usize = 64;
 const SYSCALL_INTERRUPT_DONE: u64 = 21;
 const SYSCALL_TIMER: u64 = 22;
 const SYSCALL_TIME: u64 = 23;
@@ -118,7 +124,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 14] = [
+static PROGRAMS: [(&str, &[u8]); 13] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -132,7 +138,6 @@ static PROGRAMS: [(&str, &[u8]); 14] = [
     program!("shell"),
     program!("net"),
     program!("screen"),
-    program!("about"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -167,13 +172,16 @@ enum Object {
 pub struct Right {
     object: Object,
     allowed: u8,
+    /// Метка права на канал: получатель видит её у каждого сообщения и по
+    /// ней узнаёт, от кого оно. Ноль — метки нет.
+    badge: u32,
 }
 
 impl Right {
-    pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE };
-    pub const SCREEN: Right = Right { object: Object::Screen, allowed: RIGHT_SEND | RIGHT_RECEIVE };
-    pub const LAUNCHER: Right = Right { object: Object::Launcher, allowed: RIGHT_SEND };
-    pub const DEVICES: Right = Right { object: Object::Devices, allowed: RIGHT_MANAGE };
+    pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
+    pub const SCREEN: Right = Right { object: Object::Screen, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
+    pub const LAUNCHER: Right = Right { object: Object::Launcher, allowed: RIGHT_SEND, badge: 0 };
+    pub const DEVICES: Right = Right { object: Object::Devices, allowed: RIGHT_MANAGE, badge: 0 };
 }
 
 struct Endpoint {
@@ -183,6 +191,8 @@ struct Endpoint {
     notes: u64,
     /// Тик, на котором в канал придёт уведомление таймера; 0 — таймер не заведён.
     timer_at: u64,
+    /// Сообщения, отправленные без ожидания получателя.
+    queue: VecDeque<(u64, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -214,6 +224,10 @@ struct Task {
     may_spawn: bool,
     /// Сообщение, которое задача отправляет, пока ждёт получателя.
     outgoing: u64,
+    /// Право, которое задача передаёт вместе с этим сообщением.
+    outgoing_right: Option<Right>,
+    /// Метка права, по которому отправлено это сообщение.
+    outgoing_badge: u32,
     /// До какого тика задача идёт вне очереди (по подсказке ИИ).
     boosted_until: u64,
 }
@@ -290,6 +304,8 @@ pub fn init(log: Log) {
         rights: Vec::new(),
         may_spawn: false,
         outgoing: 0,
+        outgoing_right: None,
+            outgoing_badge: 0,
         boosted_until: 0,
     };
     let mut tasks = Vec::new();
@@ -370,6 +386,8 @@ impl Kernel {
             rights: Vec::new(),
             may_spawn: false,
             outgoing: 0,
+            outgoing_right: None,
+            outgoing_badge: 0,
             boosted_until: 0,
         });
         self.current[self.cpus] = self.cpus;
@@ -431,6 +449,8 @@ impl Kernel {
             rights,
             may_spawn,
             outgoing: 0,
+            outgoing_right: None,
+            outgoing_badge: 0,
             boosted_until: 0,
         });
         let id = self.tasks.len() - 1;
@@ -558,7 +578,12 @@ impl Kernel {
 
     /// Положить право в таблицу текущей задачи; возвращает его номер.
     fn add_right(&mut self, right: Right) -> Option<u64> {
-        let rights = &mut self.tasks[self.current[self.cpu]].rights;
+        self.add_right_to(self.current[self.cpu], right)
+    }
+
+    /// Положить право в таблицу задачи; возвращает его номер.
+    fn add_right_to(&mut self, task: usize, right: Right) -> Option<u64> {
+        let rights = &mut self.tasks[task].rights;
         if let Some(free) = rights.iter().position(|slot| slot.is_none()) {
             rights[free] = Some(right);
             return Some(free as u64);
@@ -573,7 +598,23 @@ impl Kernel {
     pub fn on_syscall(&mut self, trap: &mut TrapFrame) {
         match trap.rax {
             SYSCALL_LOG => self.syscall_log(trap),
-            SYSCALL_SEND => self.syscall_send(trap),
+            SYSCALL_SEND | SYSCALL_SEND_RIGHT => self.syscall_send(trap),
+            SYSCALL_POST => self.syscall_post(trap),
+            SYSCALL_MEMORY_SIZE => {
+                // Сколько страниц в участке общей памяти: получатель чужой
+                // памяти проверяет это, прежде чем ей пользоваться.
+                let pages = match self.right(trap.rdi, RIGHT_RECEIVE) {
+                    Ok(Object::Memory { index }) => Some(self.shared_memories[index].1),
+                    _ => None,
+                };
+                Self::finish(trap, pages);
+            }
+            SYSCALL_RIGHT_DROP => {
+                // Отказаться от права: его место в таблице освобождается.
+                let rights = &mut self.tasks[self.current[self.cpu]].rights;
+                let dropped = rights.get_mut(trap.rdi as usize).and_then(|slot| slot.take());
+                trap.rax = if dropped.is_some() { 0 } else { DENIED };
+            }
             SYSCALL_RECEIVE => self.syscall_receive(trap),
             SYSCALL_EXIT => self.syscall_exit(trap),
             SYSCALL_ENDPOINT_CREATE => self.syscall_endpoint_create(trap),
@@ -623,31 +664,83 @@ impl Kernel {
         trap.rax = 0;
     }
 
+    /// Метка права текущей задачи с этим номером.
+    fn badge(&self, number: u64) -> u32 {
+        let right = self.tasks[self.current[self.cpu]].rights.get(number as usize).copied().flatten();
+        right.map_or(0, |right| right.badge)
+    }
+
+    /// Отдать сообщение задаче, которая ждёт его в канале. Вместе со словом
+    /// может прийти право: оно попадает в таблицу получателя, а его номер — в R8.
+    fn deliver(&mut self, receiver: usize, word: u64, right: Option<Right>, badge: u32) {
+        let number = right.and_then(|right| self.add_right_to(receiver, right));
+        let waiting = unsafe { &mut *self.tasks[receiver].frame };
+        waiting.rax = 0;
+        waiting.rdx = word;
+        waiting.r8 = number.unwrap_or(DENIED);
+        waiting.r9 = badge as u64;
+        self.tasks[receiver].state = TaskState::Ready;
+        self.messages_delivered += 1;
+    }
+
+    /// Отправить слово в канал и ждать, пока его примут. Вариант с правом
+    /// передаёт получателю ещё и копию одного из прав отправителя.
     fn syscall_send(&mut self, trap: &mut TrapFrame) {
         let Some(endpoint) = self.endpoint(trap.rdi, RIGHT_SEND) else {
             trap.rax = DENIED;
             return;
         };
+        let me = self.current[self.cpu];
+        let badge = self.badge(trap.rdi);
+        let mut right = None;
+        if trap.rax == SYSCALL_SEND_RIGHT {
+            right = self.tasks[me].rights.get(trap.rdx as usize).copied().flatten();
+            if right.is_none() {
+                self.rights_denied += 1;
+                trap.rax = DENIED;
+                return;
+            }
+        }
         if trap.rsi >= NOTE {
             trap.rax = DENIED; // так выглядят только уведомления ядра
             return;
         }
-        let receiver = self.tasks.iter().position(|task| task.state == TaskState::Receiving(endpoint));
-        match receiver {
-            Some(index) => {
+        match self.tasks.iter().position(|task| task.state == TaskState::Receiving(endpoint)) {
+            Some(receiver) => {
                 // Получатель уже ждёт: кладём сообщение прямо в его сохранённые регистры.
-                let waiting = unsafe { &mut *self.tasks[index].frame };
-                waiting.rax = 0;
-                waiting.rdx = trap.rsi;
-                self.tasks[index].state = TaskState::Ready;
-                self.messages_delivered += 1;
+                self.deliver(receiver, trap.rsi, right, badge);
                 trap.rax = 0;
             }
             None => {
-                self.tasks[self.current[self.cpu]].outgoing = trap.rsi;
-                self.tasks[self.current[self.cpu]].state = TaskState::Sending(endpoint);
+                self.tasks[me].outgoing = trap.rsi;
+                self.tasks[me].outgoing_right = right;
+                self.tasks[me].outgoing_badge = badge;
+                self.tasks[me].state = TaskState::Sending(endpoint);
                 self.schedule();
             }
+        }
+    }
+
+    /// Отправить слово в канал, не дожидаясь получателя: оно ляжет в очередь
+    /// канала. Так служба пишет клиентам и не зависит от того, заняты ли они.
+    /// Если очередь полна, отправитель получает отказ.
+    fn syscall_post(&mut self, trap: &mut TrapFrame) {
+        let Some(endpoint) = self.endpoint(trap.rdi, RIGHT_SEND) else {
+            trap.rax = DENIED;
+            return;
+        };
+        if trap.rsi >= NOTE {
+            trap.rax = DENIED;
+            return;
+        }
+        let badge = self.badge(trap.rdi);
+        trap.rax = 0;
+        match self.tasks.iter().position(|task| task.state == TaskState::Receiving(endpoint)) {
+            Some(receiver) => self.deliver(receiver, trap.rsi, None, badge),
+            None if self.endpoints[endpoint].queue.len() < POST_QUEUE_LENGTH => {
+                self.endpoints[endpoint].queue.push_back((trap.rsi, badge))
+            }
+            None => trap.rax = DENIED,
         }
     }
 
@@ -656,6 +749,8 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         };
+        trap.r8 = DENIED;
+        trap.r9 = 0;
         // Уведомления ядра (прерывание устройства, таймер) идут вне очереди.
         if self.endpoints[endpoint].notes != 0 {
             trap.rax = 0;
@@ -663,11 +758,21 @@ impl Kernel {
             self.endpoints[endpoint].notes = 0;
             return;
         }
+        if let Some((word, badge)) = self.endpoints[endpoint].queue.pop_front() {
+            trap.rax = 0;
+            trap.rdx = word;
+            trap.r9 = badge as u64;
+            return;
+        }
         let sender = self.tasks.iter().position(|task| task.state == TaskState::Sending(endpoint));
         match sender {
             Some(index) => {
                 trap.rax = 0;
                 trap.rdx = self.tasks[index].outgoing;
+                trap.r9 = self.tasks[index].outgoing_badge as u64;
+                if let Some(right) = self.tasks[index].outgoing_right.take() {
+                    trap.r8 = self.add_right(right).unwrap_or(DENIED);
+                }
                 let waiting = unsafe { &mut *self.tasks[index].frame };
                 waiting.rax = 0;
                 self.tasks[index].state = TaskState::Ready;
@@ -697,7 +802,7 @@ impl Kernel {
         let index = match self.endpoints.iter().position(|endpoint| !endpoint.alive) {
             Some(index) => index,
             None if self.endpoints.len() < MAX_ENDPOINTS => {
-                self.endpoints.push(Endpoint { alive: false, generation: 0, notes: 0, timer_at: 0 });
+                self.endpoints.push(Endpoint { alive: false, generation: 0, notes: 0, timer_at: 0, queue: VecDeque::new() });
                 self.endpoints.len() - 1
             }
             None => {
@@ -706,7 +811,7 @@ impl Kernel {
             }
         };
         let object = Object::Endpoint { index, generation: self.endpoints[index].generation };
-        let right = Right { object, allowed: RIGHT_SEND | RIGHT_RECEIVE | RIGHT_MANAGE };
+        let right = Right { object, allowed: RIGHT_SEND | RIGHT_RECEIVE | RIGHT_MANAGE, badge: 0 };
         match self.add_right(right) {
             Some(number) => {
                 self.endpoints[index].alive = true;
@@ -720,8 +825,14 @@ impl Kernel {
     /// Новое право на тот же объект с подмножеством разрешений исходного.
     fn syscall_derive(&mut self, trap: &mut TrapFrame) {
         let allowed = trap.rsi as u8;
+        let source = self.tasks[self.current[self.cpu]].rights.get(trap.rdi as usize).copied().flatten();
+        // Метку можно поставить один раз: право с меткой передаёт её дальше как есть.
+        let badge = match source {
+            Some(source) if source.badge != 0 => source.badge,
+            _ => trap.rdx as u32,
+        };
         let derived = match self.right(trap.rdi, allowed) {
-            Ok(object) if trap.rsi < 8 && allowed != 0 => self.add_right(Right { object, allowed }),
+            Ok(object) if trap.rsi < 8 && allowed != 0 => self.add_right(Right { object, allowed, badge }),
             _ => None,
         };
         match derived {
@@ -744,6 +855,7 @@ impl Kernel {
         self.endpoints[index].generation += 1;
         self.endpoints[index].notes = 0;
         self.endpoints[index].timer_at = 0;
+        self.endpoints[index].queue.clear();
         self.endpoints_closed += 1;
         for task in self.tasks.iter_mut() {
             if task.state == TaskState::Sending(index) || task.state == TaskState::Receiving(index) {
@@ -846,6 +958,7 @@ impl Kernel {
         let right = Right {
             object: Object::IoPorts { first: first as u16, last: (first + count - 1) as u16 },
             allowed: RIGHT_SEND | RIGHT_RECEIVE,
+            badge: 0,
         };
         Self::finish(trap, if granted { self.add_right(right) } else { None });
     }
@@ -859,7 +972,7 @@ impl Kernel {
             && interrupts::open_device_line(line);
         let mut number = None;
         if granted {
-            number = self.add_right(Right { object: Object::Interrupt { line: line as u8 }, allowed: RIGHT_RECEIVE });
+            number = self.add_right(Right { object: Object::Interrupt { line: line as u8 }, allowed: RIGHT_RECEIVE, badge: 0 });
             self.claimed_lines[line] = number.is_some();
         }
         Self::finish(trap, number);
@@ -899,7 +1012,7 @@ impl Kernel {
     /// с устройством.
     fn syscall_device_memory(&mut self, trap: &mut TrapFrame) {
         let granted = matches!(self.right(trap.rdi, RIGHT_MANAGE), Ok(Object::Devices));
-        let right = Right { object: Object::DeviceMemory, allowed: RIGHT_SEND | RIGHT_RECEIVE };
+        let right = Right { object: Object::DeviceMemory, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
         Self::finish(trap, if granted { self.add_right(right) } else { None });
     }
 
@@ -932,7 +1045,7 @@ impl Kernel {
                 unsafe { core::ptr::write_bytes(phys_to_virt(physical) as *mut u8, 0, (pages * FRAME_SIZE) as usize) };
                 self.shared_memories.push((physical, pages));
                 let object = Object::Memory { index: self.shared_memories.len() - 1 };
-                number = self.add_right(Right { object, allowed: RIGHT_SEND | RIGHT_RECEIVE });
+                number = self.add_right(Right { object, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 });
             }
         }
         Self::finish(trap, number);
@@ -1081,6 +1194,8 @@ impl Kernel {
                 let waiting = unsafe { &mut *receiver.frame };
                 waiting.rax = 0;
                 waiting.rdx = NOTE | note;
+                waiting.r8 = DENIED;
+                waiting.r9 = 0;
                 receiver.state = TaskState::Ready;
             }
             None => self.endpoints[endpoint].notes |= note,

@@ -3,8 +3,9 @@
 //! Забирает экран у ядра и собирает на нём рабочий стол: фон, панель задач и
 //! окна. Каждое окно — поверхность в памяти: окно терминала служба рисует
 //! сама (в нём журнал системы и строка, которую набирает пользователь),
-//! остальные рисуют их программы в общей памяти. Служба складывает окна в
-//! нужном порядке, двигает их мышью и рисует указатель.
+//! остальные программы просят окна у службы и рисуют в общей памяти. Служба
+//! складывает окна в нужном порядке, двигает и закрывает их мышью, рисует
+//! указатель и передаёт нажатия клавиш программе активного окна.
 #![no_std]
 #![no_main]
 
@@ -14,8 +15,8 @@ use domovoy_user::*;
 
 const SCREEN: u64 = 0;
 const INBOX: u64 = 1;
-/// Общая память с окном программы `about`.
-const ABOUT_SURFACE: u64 = 2;
+/// Канал оболочки: туда уходит набранное в окне терминала.
+const KEYS: u64 = 2;
 
 // Цвета из прототипа оболочки: тёмная тема с янтарным акцентом.
 const DESKTOP_TOP: u32 = 0x161B26;
@@ -38,7 +39,7 @@ const PANEL_HEIGHT: i32 = 52;
 const TITLE_HEIGHT: i32 = 36;
 const COLUMNS: usize = 96;
 const ROWS: usize = 64;
-const WINDOWS: usize = 2;
+const WINDOWS: usize = 8;
 const TERMINAL: usize = 0;
 /// Кнопки окон на панели задач: где начинаются и какой у них шаг.
 const TASKS_LEFT: i32 = 160;
@@ -148,23 +149,43 @@ fn surface_create(width: usize, height: usize) -> Option<Surface> {
 }
 
 struct Window {
-    title: &'static [u8],
+    title: [u8; screen::TITLE_LENGTH],
+    title_length: usize,
     /// Левый верхний угол окна вместе с заголовком.
     x: i32,
     y: i32,
-    /// Содержимое окна под заголовком.
-    surface: Surface,
+    /// Содержимое окна под заголовком. Пока программа не отдала память
+    /// окна, его нет и окно не показывается.
+    surface: Option<Surface>,
+    /// Право писать в канал программы и право на память окна: от обоих
+    /// служба отказывается, когда окно закрыто. У терминала их нет.
+    events: u64,
+    memory: u64,
 }
 
 impl Window {
+    fn title(&self) -> &[u8] {
+        &self.title[..self.title_length]
+    }
+
+    fn name(&self) -> &str {
+        core::str::from_utf8(self.title()).unwrap_or("?")
+    }
+
+    fn size(&self) -> (i32, i32) {
+        self.surface.as_ref().map_or((0, 0), |surface| (surface.width as i32, surface.height as i32))
+    }
+
     /// Место окна на экране вместе с рамкой и тенью.
     fn outline(&self) -> Rect {
-        Rect::new(self.x - 1, self.y - 1, self.surface.width as i32 + 10, TITLE_HEIGHT + self.surface.height as i32 + 12)
+        let (width, height) = self.size();
+        Rect::new(self.x - 1, self.y - 1, width + 10, TITLE_HEIGHT + height + 12)
     }
 
     /// Само окно: заголовок и содержимое.
     fn frame(&self) -> Rect {
-        Rect::new(self.x, self.y, self.surface.width as i32, TITLE_HEIGHT + self.surface.height as i32)
+        let (width, height) = self.size();
+        Rect::new(self.x, self.y, width, TITLE_HEIGHT + height)
     }
 }
 
@@ -173,9 +194,10 @@ struct Desktop {
     /// Здесь рабочий стол собирается, прежде чем попасть на экран: так на
     /// экране не видно, как окна рисуются одно поверх другого.
     back: Surface,
-    windows: [Window; WINDOWS],
-    /// Порядок окон от нижнего к верхнему. Верхнее окно — активное.
+    windows: [Option<Window>; WINDOWS],
+    /// Показанные окна от нижнего к верхнему. Верхнее окно — активное.
     order: [usize; WINDOWS],
+    shown: usize,
     pointer: (i32, i32),
     buttons: u64,
     /// Окно, которое сейчас тащат мышью, и место, за которое его держат.
@@ -192,7 +214,15 @@ impl Desktop {
     }
 
     fn active(&self) -> usize {
-        self.order[WINDOWS - 1]
+        self.order[self.shown - 1]
+    }
+
+    fn window(&self, index: usize) -> &Window {
+        self.windows[index].as_ref().unwrap_or_else(|| exit(2))
+    }
+
+    fn is_shown(&self, index: usize) -> bool {
+        self.order[..self.shown].contains(&index)
     }
 
     fn panel(&self) -> Rect {
@@ -217,21 +247,22 @@ impl Desktop {
             self.back.fill(area.x, row, area.width, 1, mix(16) << 16 | mix(8) << 8 | mix(0));
         }
 
-        for &index in &self.order {
-            let window = &self.windows[index];
+        for &index in &self.order[..self.shown] {
+            let window = self.window(index);
+            let Some(surface) = &window.surface else { continue };
             let active = index == self.active();
             let frame = window.frame();
             self.back.fill(frame.x + 8, frame.y + 10, frame.width, frame.height, SHADOW);
             self.back.fill(frame.x - 1, frame.y - 1, frame.width + 2, frame.height + 2, if active { MUTED } else { BORDER });
             self.back.fill(frame.x, frame.y, frame.width, TITLE_HEIGHT, if active { TITLE_ACTIVE } else { TITLE });
-            self.back.text(frame.x + 16, frame.y + 11, 2, if active { TEXT } else { MUTED }, window.title);
+            self.back.text(frame.x + 16, frame.y + 11, 2, if active { TEXT } else { MUTED }, window.title());
             // Кнопки окна, как в Windows: свернуть, развернуть, закрыть.
             let buttons = frame.x + frame.width - 108;
             self.back.text(buttons + 8, frame.y + 11, 2, MUTED, b"_");
             self.back.fill(buttons + 44, frame.y + 12, 12, 12, MUTED);
             self.back.fill(buttons + 46, frame.y + 14, 8, 8, if active { TITLE_ACTIVE } else { TITLE });
             self.back.text(buttons + 80, frame.y + 11, 2, MUTED, b"x");
-            self.back.blit(frame.x, frame.y + TITLE_HEIGHT, &window.surface);
+            self.back.blit(frame.x, frame.y + TITLE_HEIGHT, surface);
         }
 
         // Панель задач внизу, поверх окон: кнопка системы, открытые окна, часы.
@@ -240,13 +271,15 @@ impl Desktop {
         self.back.fill(0, panel, width, 1, BORDER);
         self.back.fill(16, panel + 10, 128, 32, ACCENT);
         self.back.text(32, panel + 19, 2, 0x1A1206, b"Domovoy");
-        for (index, window) in self.windows.iter().enumerate() {
-            let left = TASKS_LEFT + index as i32 * TASK_STEP;
+        let mut left = TASKS_LEFT;
+        for index in (0..WINDOWS).filter(|&index| self.is_shown(index)) {
             if index == self.active() {
                 self.back.fill(left, panel + 10, TASK_STEP - 12, 32, TITLE);
                 self.back.fill(left, panel + 46, TASK_STEP - 12, 3, ACCENT);
             }
-            self.back.text(left + 16, panel + 19, 2, if index == self.active() { TEXT } else { MUTED }, window.title);
+            let title = self.window(index).title();
+            self.back.text(left + 16, panel + 19, 2, if index == self.active() { TEXT } else { MUTED }, &title[..title.len().min(9)]);
+            left += TASK_STEP;
         }
         let seconds = time() / 100;
         let mut clock = Line::new();
@@ -262,7 +295,7 @@ impl Desktop {
     /// Показать на экране содержимое окна или его части (место задано
     /// относительно содержимого окна).
     fn compose_window(&mut self, index: usize, part: Rect) {
-        let window = &self.windows[index];
+        let window = self.window(index);
         let area = Rect::new(window.x + part.x, window.y + TITLE_HEIGHT + part.y, part.width, part.height)
             .intersect(window.frame());
         self.compose(area);
@@ -316,12 +349,77 @@ impl Desktop {
         if self.active() == index {
             return;
         }
-        let place = self.order.iter().position(|&window| window == index).unwrap_or(0);
-        self.order.copy_within(place + 1.., place);
-        self.order[WINDOWS - 1] = index;
-        // Меняются рамки обоих окон и панель задач.
+        let place = self.order[..self.shown].iter().position(|&window| window == index).unwrap_or(0);
+        self.order.copy_within(place + 1..self.shown, place);
+        self.order[self.shown - 1] = index;
+        // Меняются рамки окон и панель задач.
         self.compose(self.back.bounds());
-        say!("active window: {}", core::str::from_utf8(self.windows[index].title).unwrap_or("?"));
+        say!("active window: {}", self.window(index).name());
+    }
+
+    /// Программа просит окно: запоминаем её канал и сообщаем номер окна.
+    fn open(&mut self, events: u64) {
+        match self.windows.iter().position(|window| window.is_none()) {
+            Some(index) if post(events, screen::event::OPENED | index as u64) => {
+                self.windows[index] = Some(Window {
+                    title: [0; screen::TITLE_LENGTH],
+                    title_length: 0,
+                    x: 0,
+                    y: 0,
+                    surface: None,
+                    events,
+                    memory: NONE,
+                });
+            }
+            _ => {
+                post(events, screen::event::REFUSED);
+                drop_right(events);
+            }
+        }
+    }
+
+    /// Программа отдала память окна: проверяем её и показываем окно.
+    fn attach(&mut self, index: usize, width: usize, height: usize, memory: u64) {
+        let waiting = matches!(self.windows.get(index), Some(Some(window)) if window.surface.is_none());
+        let bytes = width * height * 4;
+        // Памяти должно хватать на заявленный размер: иначе служба вышла бы
+        // за её пределы.
+        let fits = (64..=self.screen.width).contains(&width)
+            && (32..=self.screen.height).contains(&height)
+            && memory_size(memory).is_some_and(|pages| pages as usize * 4096 >= bytes + screen::TITLE_LENGTH);
+        let pixels = if waiting && fits { memory_map(memory) } else { None };
+        let Some(pixels) = pixels else {
+            drop_right(memory);
+            return;
+        };
+        let opened = (self.shown - 1) as i32;
+        let (x, y) = (self.width() - width as i32 - 72 - 32 * opened, 96 + 32 * opened);
+        let Some(window) = self.windows[index].as_mut() else { return };
+        let title = unsafe { core::slice::from_raw_parts(pixels.add(bytes), screen::TITLE_LENGTH) };
+        window.title_length = title.iter().position(|&byte| !byte.is_ascii_graphic() && byte != b' ').unwrap_or(title.len());
+        window.title[..window.title_length].copy_from_slice(&title[..window.title_length]);
+        window.surface = Some(Surface::new(pixels as *mut u32, width, height));
+        window.memory = memory;
+        (window.x, window.y) = (x.max(0), y);
+        self.order[self.shown] = index;
+        self.shown += 1;
+        self.compose(self.back.bounds());
+        say!("window {} opened, {}x{}", self.window(index).name(), width, height);
+    }
+
+    /// Пользователь закрыл окно: убираем его и сообщаем программе.
+    fn close(&mut self, index: usize) {
+        let Some(window) = self.windows[index].take() else { return };
+        post(window.events, screen::event::CLOSED);
+        drop_right(window.events);
+        drop_right(window.memory);
+        if let Some(place) = self.order[..self.shown].iter().position(|&shown| shown == index) {
+            self.order.copy_within(place + 1..self.shown, place);
+            self.shown -= 1;
+        }
+        self.dragged = None;
+        self.compose(self.back.bounds());
+        say!("window {} closed", window.name());
     }
 
     /// Движение мыши или нажатие её кнопок.
@@ -335,30 +433,21 @@ impl Desktop {
 
         if buttons & 1 == 0 {
             if let Some((index, ..)) = self.dragged.take() {
-                let window = &self.windows[index];
-                say!("window {} placed at {}, {}", core::str::from_utf8(window.title).unwrap_or("?"), window.x, window.y);
+                let window = self.window(index);
+                say!("window {} placed at {}, {}", window.name(), window.x, window.y);
             }
         }
         if pressed {
-            if self.panel().contains(x, y) {
-                let task = (x - TASKS_LEFT) / TASK_STEP;
-                if x >= TASKS_LEFT && (task as usize) < WINDOWS {
-                    self.raise(task as usize);
-                }
-            } else if let Some(&index) = self.order.iter().rev().find(|&&index| self.windows[index].frame().contains(x, y)) {
-                self.raise(index);
-                let window = &self.windows[index];
-                if y < window.y + TITLE_HEIGHT {
-                    self.dragged = Some((index, x - window.x, y - window.y));
-                }
-            }
+            self.on_press(x, y);
         } else if let Some((index, hold_x, hold_y)) = self.dragged {
             // Окно едет за указателем, но заголовок остаётся в пределах экрана.
-            let (width, limit) = (self.windows[index].surface.width as i32, self.height() - PANEL_HEIGHT - TITLE_HEIGHT);
-            let old = self.windows[index].outline();
-            self.windows[index].x = (x - hold_x).clamp(64 - width, self.width() - 64);
-            self.windows[index].y = (y - hold_y).clamp(0, limit);
-            let new = self.windows[index].outline();
+            let (width, limit) = (self.window(index).size().0, self.height() - PANEL_HEIGHT - TITLE_HEIGHT);
+            let old = self.window(index).outline();
+            let (new_x, new_y) = ((x - hold_x).clamp(64 - width, self.width() - 64), (y - hold_y).clamp(0, limit));
+            if let Some(window) = self.windows[index].as_mut() {
+                (window.x, window.y) = (new_x, new_y);
+            }
+            let new = self.window(index).outline();
             if old != new {
                 self.compose(old.union(new));
             }
@@ -366,6 +455,37 @@ impl Desktop {
         // Стираем указатель на прежнем месте и рисуем на новом.
         self.present(before);
         self.draw_pointer();
+    }
+
+    /// Нажата левая кнопка мыши.
+    fn on_press(&mut self, x: i32, y: i32) {
+        if self.panel().contains(x, y) {
+            // Кнопки окон на панели задач идут в порядке номеров окон.
+            let task = (x - TASKS_LEFT) / TASK_STEP;
+            let shown = (0..WINDOWS).filter(|&index| self.is_shown(index)).nth(task.max(0) as usize);
+            if let (true, Some(index)) = (x >= TASKS_LEFT, shown) {
+                self.raise(index);
+            }
+            return;
+        }
+        let hit = self.order[..self.shown].iter().rev().find(|&&index| self.window(index).frame().contains(x, y));
+        let Some(&index) = hit else { return };
+        self.raise(index);
+        let window = self.window(index);
+        let frame = window.frame();
+        if y >= frame.y + TITLE_HEIGHT {
+            // Щелчок внутри окна достаётся его программе.
+            if index != TERMINAL {
+                post(window.events, screen::event::CLICK | ((y - frame.y - TITLE_HEIGHT) as u64) << 16 | (x - frame.x) as u64);
+            }
+        } else if x >= frame.x + frame.width - 36 {
+            // Кнопка закрытия. Терминал — часть самой службы, он не закрывается.
+            if index != TERMINAL {
+                self.close(index);
+            }
+        } else {
+            self.dragged = Some((index, x - frame.x, y - frame.y));
+        }
     }
 }
 
@@ -378,43 +498,49 @@ pub fn main() -> u64 {
     let (width, height) = (screen.width, screen.height);
     let terminal_width = (width - 80).min(32 + COLUMNS * CELL_WIDTH as usize);
     let terminal_height = height - PANEL_HEIGHT as usize - 64 - TITLE_HEIGHT as usize;
-    let (Some(back), Some(terminal), Some(about)) =
-        (surface_create(width, height), surface_create(terminal_width, terminal_height), memory_map(ABOUT_SURFACE))
+    let (Some(back), Some(terminal)) = (surface_create(width, height), surface_create(terminal_width, terminal_height))
     else {
         return 1;
     };
-    let about = Surface::new(about as *mut u32, screen::ABOUT_WIDTH, screen::ABOUT_HEIGHT);
+    let mut title = [0; screen::TITLE_LENGTH];
+    title[..8].copy_from_slice(b"Terminal");
     let mut desktop = Desktop {
         screen,
         back,
-        windows: [
-            Window { title: b"Terminal", x: 40, y: 32, surface: terminal },
-            Window { title: b"About", x: (width - screen::ABOUT_WIDTH) as i32 - 72, y: 96, surface: about },
-        ],
-        order: [TERMINAL, screen::ABOUT_WINDOW as usize],
+        windows: [const { None }; WINDOWS],
+        order: [TERMINAL; WINDOWS],
+        shown: 1,
         pointer: (width as i32 / 2, height as i32 / 2),
         buttons: 0,
         dragged: None,
     };
+    desktop.windows[TERMINAL] =
+        Some(Window { title, title_length: 8, x: 40, y: 32, surface: Some(terminal), events: NONE, memory: NONE });
+    // Поверхность терминала живёт всё время работы службы.
+    let terminal = {
+        let surface = desktop.window(TERMINAL).surface.as_ref().unwrap_or_else(|| exit(2));
+        Surface::new(surface.pixels, surface.width, surface.height)
+    };
     let content = unsafe { &mut *(&raw mut CONTENT) };
-    content.draw(&desktop.windows[TERMINAL].surface);
+    content.draw(&terminal);
     desktop.compose(desktop.back.bounds());
     say!("desktop ready, {}x{}", width, height);
     timer(INBOX, 100);
 
     let mut chunk = [0u8; 1024];
-    while let Some(word) = receive(INBOX) {
+    while let Some(message) = receive_message(INBOX) {
+        let word = message.word;
         if word >= note::BASE {
             if word & note::LOG != 0 {
                 loop {
                     let count = log_read(SCREEN, &mut chunk);
-                    content.feed(&chunk[..count], columns(&desktop.windows[TERMINAL].surface));
+                    content.feed(&chunk[..count], columns(&terminal));
                     if count < chunk.len() {
                         break;
                     }
                 }
-                content.draw(&desktop.windows[TERMINAL].surface);
-                desktop.compose(desktop.windows[TERMINAL].frame());
+                content.draw(&terminal);
+                desktop.compose(desktop.window(TERMINAL).frame());
             }
             if word & note::TIMER != 0 {
                 // Часы на панели задач.
@@ -424,18 +550,40 @@ pub fn main() -> u64 {
             }
             continue;
         }
+
+        if message.badge != screen::BADGE_INPUT {
+            // Сообщения программ: просьба об окне, память окна, перерисовка.
+            let index = (word >> 32 & 0xFF) as usize;
+            match message.right {
+                Some(right) if word & screen::OPEN != 0 => desktop.open(right),
+                Some(right) if word & screen::SURFACE != 0 => {
+                    desktop.attach(index, (word & 0xFFFF) as usize, (word >> 16 & 0xFFFF) as usize, right)
+                }
+                Some(right) => {
+                    drop_right(right);
+                }
+                None if word & screen::DAMAGE != 0 && index != TERMINAL && index < WINDOWS && desktop.is_shown(index) => {
+                    desktop.compose(desktop.window(index).frame())
+                }
+                None => {}
+            }
+            continue;
+        }
+        // Дальше — только драйвер клавиатуры и мыши.
+        if let Some(right) = message.right {
+            drop_right(right);
+        }
         if word & screen::POINTER != 0 {
             desktop.on_pointer(word as u16 as i16 as i32, (word >> 16) as u16 as i16 as i32, word >> 32 & 7);
             continue;
         }
-        if word & screen::DAMAGE != 0 {
-            let index = (word & 0xFF) as usize;
-            if index < WINDOWS && index != TERMINAL {
-                desktop.compose(desktop.windows[index].frame());
-            }
+        // Набранный символ достаётся активному окну.
+        let active = desktop.active();
+        if active != TERMINAL {
+            post(desktop.window(active).events, screen::event::KEY | word & 0xFF);
             continue;
         }
-        // Остальное — символы, которые набирает пользователь.
+        post(KEYS, word & 0xFF);
         match word as u8 {
             b'\n' => content.input_length = 0,
             8 => content.input_length = content.input_length.saturating_sub(1),
@@ -445,7 +593,7 @@ pub fn main() -> u64 {
             }
             _ => {}
         }
-        let changed = content.draw_input(&desktop.windows[TERMINAL].surface);
+        let changed = content.draw_input(&terminal);
         desktop.compose_window(TERMINAL, changed);
     }
     0

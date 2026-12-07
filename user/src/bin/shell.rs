@@ -1,6 +1,6 @@
 //! shell — командная оболочка, первая версия.
 //!
-//! Читает символы от драйвера клавиатуры, собирает из них строку и по
+//! Читает символы, набранные в окне терминала, собирает из них строку и по
 //! нажатию Enter выполняет команду. С файлами работает через файловую
 //! службу, программы запускает с диска.
 #![no_std]
@@ -14,8 +14,9 @@ const KEYS: u64 = 2;
 const LAUNCHER: u64 = 3;
 const NET: u64 = 4;
 const NET_REPLIES: u64 = 5;
-/// Служба экрана: ей оболочка сообщает каждый набранный символ.
-const SCREEN: u64 = 6;
+/// Право открывать окна: оболочка передаёт его программам, запущенным
+/// командой open.
+const WINDOWS: u64 = 6;
 
 const NAME: usize = 48;
 
@@ -79,14 +80,16 @@ impl Shell {
         }
     }
 
-    fn run(&mut self, name: &str) {
+    /// Запустить программу с диска. Если `passed` не `NONE`, программа
+    /// получает это право, иначе — никаких.
+    fn run(&mut self, name: &str, passed: u64) {
         let Some(size) = self.request(files::READ, 0, name) else {
             say!("no such program: {}", name);
             return;
         };
         // Ядро загружает программу прямо из общей памяти, начиная с её начала.
         self.shared.copy_within(files::DATA..files::DATA + size as usize, 0);
-        match spawn_image(LAUNCHER, BUFFER, size, name, NONE) {
+        match spawn_image(LAUNCHER, BUFFER, size, name, passed) {
             Some(_) => say!("started {} from disk ({} bytes)", name, size),
             None => say!("cannot start {}: not a program", name),
         }
@@ -122,14 +125,15 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, ping A.B.C.D"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, ping A.B.C.D"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
                 Some((name, text)) => self.save(name, text.trim()),
                 None => say!("usage: write NAME TEXT"),
             },
-            "run" => self.run(rest),
+            "run" => self.run(rest, NONE),
+            "open" => self.run(rest, WINDOWS),
             "ping" => self.ping(rest),
             _ => say!("unknown command: {} (try help)", command),
         }
@@ -145,7 +149,6 @@ pub fn main() -> u64 {
     let mut line = [0u8; 96];
     let mut length = 0;
     while let Some(key) = receive(KEYS) {
-        send(SCREEN, key);
         match key as u8 {
             b'\n' => {
                 let text = core::str::from_utf8(&line[..length]).unwrap_or("").trim();

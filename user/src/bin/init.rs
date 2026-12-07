@@ -36,19 +36,20 @@ pub fn main() -> u64 {
     }
 
     // Служба экрана забирает экран у ядра и рисует рабочий стол. В её канал
-    // приходят уведомления о журнале и символы, которые набирает пользователь.
+    // пишут драйвер клавиатуры и мыши и программы с окнами; по метке права
+    // служба отличает одних от других. Набранное в окне терминала она
+    // передаёт оболочке.
     const SCREEN: u64 = 3;
-    let Some(screen_inbox) = endpoint_create() else { return 1 };
-    let (Some(screen_in), Some(screen_out)) = (derive(screen_inbox, rights::RECEIVE), derive(screen_inbox, rights::SEND))
-    else {
-        return 1;
-    };
-    // Окно программы — участок общей памяти: программа в нём рисует, служба
-    // экрана показывает его на экране.
-    let Some(about_window) = memory_create(screen::ABOUT_PAGES) else { return 1 };
-    if spawn(program::SCREEN, [SCREEN, screen_in, about_window]).is_none()
-        || spawn(program::ABOUT, [about_window, screen_out, NONE]).is_none()
-    {
+    let (Some(screen_inbox), Some(keys)) = (endpoint_create(), endpoint_create()) else { return 1 };
+    let rights = [
+        derive(screen_inbox, rights::RECEIVE),
+        derive_badged(screen_inbox, rights::SEND, screen::BADGE_INPUT),
+        derive_badged(screen_inbox, rights::SEND, screen::BADGE_CLIENT),
+        derive(keys, rights::SEND),
+        derive(keys, rights::RECEIVE),
+    ];
+    let [Some(screen_in), Some(input_out), Some(windows), Some(keys_out), Some(keys_in)] = rights else { return 1 };
+    if spawn(program::SCREEN, [SCREEN, screen_in, keys_out]).is_none() {
         return 1;
     }
 
@@ -59,14 +60,9 @@ pub fn main() -> u64 {
     let keyboard_ports = device_ports(DEVICES, 0x60, 5);
     let keyboard_line = device_interrupt(DEVICES, 1);
     let mouse_line = device_interrupt(DEVICES, 12);
-    // Набранные символы драйвер клавиатуры отправляет в этот канал.
-    let keys = endpoint_create();
-    let (Some(pci_ports), Some(keyboard_ports), Some(keyboard_line), Some(mouse_line), Some(keys)) =
-        (pci_ports, keyboard_ports, keyboard_line, mouse_line, keys)
+    let (Some(pci_ports), Some(keyboard_ports), Some(keyboard_line), Some(mouse_line)) =
+        (pci_ports, keyboard_ports, keyboard_line, mouse_line)
     else {
-        return 1;
-    };
-    let (Some(keys_out), Some(keys_in)) = (derive(keys, rights::SEND), derive(keys, rights::RECEIVE)) else {
         return 1;
     };
     // Служба pci сообщает о найденных устройствах по этому каналу.
@@ -74,7 +70,7 @@ pub fn main() -> u64 {
     let Some(report) = derive(found, rights::SEND) else { return 1 };
     say!("starting drivers: pci, keyboard and mouse, each with its own ports only");
     if spawn(program::PCI, [pci_ports, report, NONE]).is_none()
-        || spawn_all(program::KEYBOARD, &[keyboard_ports, keyboard_line, keys_out, mouse_line, screen_out]).is_none()
+        || spawn_all(program::KEYBOARD, &[keyboard_ports, keyboard_line, input_out, mouse_line, input_out]).is_none()
     {
         return 1;
     }
@@ -112,7 +108,8 @@ pub fn main() -> u64 {
             let memory = device_memory(DEVICES);
             // Цепочка служб: оболочка — файловая служба — драйвер диска. Соседи
             // говорят по каналу (запрос и ответ) и делят участок памяти для
-            // данных. Оболочка получает ещё клавиатуру и право запускать программы.
+            // данных. Оболочка получает ещё клавиатуру, право запускать программы и право
+            // открывать окна, которое может передать запущенной программе.
             const LAUNCHER: u64 = 2;
             let (disk_channel, disk_buffer) = (endpoint_create(), memory_create(1));
             let (files_channel, files_buffer) = (endpoint_create(), memory_create(files::BUFFER_PAGES));
@@ -133,7 +130,7 @@ pub fn main() -> u64 {
                         LAUNCHER,
                         derive(net_inbox, rights::SEND).unwrap_or(NONE),
                         derive(net_replies, rights::RECEIVE).unwrap_or(NONE),
-                        screen_out,
+                        windows,
                     ],
                 )
                 .is_some();
