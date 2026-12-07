@@ -2,7 +2,35 @@
 //! поверхности в другую. Этим пользуются и служба экрана, и программы,
 //! которые рисуют содержимое своих окон.
 
-use crate::font::{glyph, GLYPH_WIDTH};
+/// Углы прямоугольника, которые нужно скруглить.
+pub mod corner {
+    pub const TOP: u8 = 1;
+    pub const BOTTOM: u8 = 2;
+    pub const ALL: u8 = TOP | BOTTOM;
+}
+
+/// Смешать два цвета: `alpha` от 0 (остаётся `under`) до 255 (целиком `over`).
+pub fn mix(under: u32, over: u32, alpha: u32) -> u32 {
+    let channel = |shift: u32| {
+        let (from, to) = (under >> shift & 0xFF, over >> shift & 0xFF);
+        (from * (255 - alpha) + to * alpha + 127) / 255 << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+/// Какая доля точки (0–255) попадает внутрь скруглённого угла. Точка задана
+/// относительно угла прямоугольника; центр дуги в точке (radius, radius).
+fn coverage(radius: i32, x: i32, y: i32) -> u32 {
+    let (center, limit) = (radius * 8, radius * radius * 64);
+    let mut inside = 0;
+    for sample_y in 0..4 {
+        for sample_x in 0..4 {
+            let (dx, dy) = (x * 8 + 1 + sample_x * 2 - center, y * 8 + 1 + sample_y * 2 - center);
+            inside += (dx * dx + dy * dy <= limit) as u32;
+        }
+    }
+    inside * 255 / 16
+}
 
 /// Прямоугольник на экране. Пустой, если ширина или высота не больше нуля.
 #[derive(Clone, Copy, PartialEq)]
@@ -83,18 +111,76 @@ impl Surface {
         }
     }
 
-    pub fn text(&self, x: i32, y: i32, scale: i32, color: u32, text: &[u8]) {
-        let step = (GLYPH_WIDTH as i32 + 1) * scale;
-        for (position, &symbol) in text.iter().enumerate() {
-            let left = x + position as i32 * step;
-            if left + step <= self.clip.x || left >= self.clip.x + self.clip.width {
-                continue;
+    /// Закрасить одну точку полупрозрачным цветом.
+    pub fn blend(&self, x: i32, y: i32, color: u32, alpha: u32) {
+        if alpha == 0 || !self.clip.contains(x, y) {
+            return;
+        }
+        let pixel = unsafe { &mut *self.pixels.add(y as usize * self.width + x as usize) };
+        *pixel = if alpha >= 255 { color } else { mix(*pixel, color, alpha) };
+    }
+
+    /// Закрасить прямоугольник полупрозрачным цветом.
+    pub fn blend_fill(&self, x: i32, y: i32, width: i32, height: i32, color: u32, alpha: u32) {
+        let area = Rect::new(x, y, width, height).intersect(self.clip);
+        for row in area.y..area.y + area.height.max(0) {
+            for column in area.x..area.x + area.width.max(0) {
+                let pixel = unsafe { &mut *self.pixels.add(row as usize * self.width + column as usize) };
+                *pixel = mix(*pixel, color, alpha);
             }
-            for (row, bits) in glyph(symbol).iter().enumerate() {
-                for column in 0..GLYPH_WIDTH {
-                    if bits >> (GLYPH_WIDTH - 1 - column) & 1 == 1 {
-                        self.fill(left + column as i32 * scale, y + row as i32 * scale, scale, scale, color);
-                    }
+        }
+    }
+
+    /// Закрасить прямоугольник со скруглёнными углами (со сглаживанием).
+    pub fn round_fill(&self, x: i32, y: i32, width: i32, height: i32, radius: i32, corners: u8, color: u32) {
+        self.rounded(Rect::new(x, y, width, height), radius, corners, None, color);
+    }
+
+    /// Скопировать другую поверхность, скруглив её углы.
+    pub fn blit_rounded(&self, x: i32, y: i32, source: &Surface, radius: i32, corners: u8) {
+        self.rounded(Rect::new(x, y, source.width as i32, source.height as i32), radius, corners, Some(source), 0);
+    }
+
+    fn rounded(&self, place: Rect, radius: i32, corners: u8, source: Option<&Surface>, color: u32) {
+        let area = place.intersect(self.clip);
+        if area.is_empty() {
+            return;
+        }
+        let radius = radius.min(place.width / 2).min(place.height / 2).max(0);
+        for row in area.y..area.y + area.height {
+            let (from_top, from_bottom) = (row - place.y, place.y + place.height - 1 - row);
+            // Строка внутри скруглённого угла: края рисуются по точкам.
+            let depth = if from_top < radius && corners & corner::TOP != 0 {
+                Some(from_top)
+            } else if from_bottom < radius && corners & corner::BOTTOM != 0 {
+                Some(from_bottom)
+            } else {
+                None
+            };
+            let inset = if depth.is_some() { radius } else { 0 };
+            let pixel = |column: i32| match source {
+                Some(source) => unsafe {
+                    source.pixels.add((row - place.y) as usize * source.width + (column - place.x) as usize).read()
+                },
+                None => color,
+            };
+            let span = Rect::new(place.x + inset, row, place.width - 2 * inset, 1).intersect(area);
+            if !span.is_empty() {
+                let start = unsafe { self.pixels.add(row as usize * self.width + span.x as usize) };
+                match source {
+                    Some(source) => unsafe {
+                        let from = source.pixels.add((row - place.y) as usize * source.width + (span.x - place.x) as usize);
+                        core::ptr::copy_nonoverlapping(from, start, span.width as usize);
+                    },
+                    None => unsafe { core::slice::from_raw_parts_mut(start, span.width as usize).fill(color) },
+                }
+            }
+            if let Some(depth) = depth {
+                for step in 0..radius {
+                    let alpha = coverage(radius, step, depth);
+                    let (left, right) = (place.x + step, place.x + place.width - 1 - step);
+                    self.blend(left, row, pixel(left), alpha);
+                    self.blend(right, row, pixel(right), alpha);
                 }
             }
         }

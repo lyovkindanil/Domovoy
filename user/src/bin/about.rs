@@ -8,7 +8,9 @@
 #![no_std]
 #![no_main]
 
+use domovoy_user::draw::corner;
 use domovoy_user::screen::{event, Window};
+use domovoy_user::text::{HEADING, UI, UI_BOLD};
 use domovoy_user::*;
 
 /// Право открывать окна, выданное оболочкой.
@@ -28,13 +30,13 @@ pub fn main() -> u64 {
     let surface = &window.surface;
     let width = surface.width as i32;
     surface.fill(0, 0, width, surface.height as i32, BACKGROUND);
-    surface.fill(24, 20, 40, 40, ACCENT);
-    surface.text(35, 26, 4, 0x1A1206, b"D");
-    surface.text(80, 22, 3, TEXT, b"Domovoy");
-    surface.text(80, 50, 1, MUTED, b"version 0.3, phase 3: graphics");
-    surface.fill(24, 76, width - 48, 1, 0x343D4D);
-    surface.text(24, 90, 2, MUTED, b"this window is drawn by");
-    surface.text(24, 110, 2, MUTED, b"a separate program");
+    surface.round_fill(24, 22, 44, 44, 11, corner::ALL, ACCENT);
+    HEADING.draw(surface, 24 + (44 - HEADING.width("D")) / 2, 26, 0x1A1206, "D");
+    HEADING.draw(surface, 84, 18, TEXT, "Domovoy");
+    UI.draw(surface, 85, 52, MUTED, "Version 0.3 · phase 3: graphics");
+    surface.fill(24, 84, width - 48, 1, 0x343D4D);
+    UI.draw(surface, 24, 98, MUTED, "This window is drawn by a separate program");
+    UI.draw(surface, 24, 118, MUTED, "that asked the screen service for it.");
     say!("window opened");
 
     let mut last_key = b'-';
@@ -45,10 +47,11 @@ pub fn main() -> u64 {
             &mut line,
             format_args!("uptime {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60),
         );
-        surface.fill(24, 138, width - 48, 44, BACKGROUND);
-        surface.text(24, 140, 2, ACCENT, line.as_str().as_bytes());
-        surface.text(24, 164, 2, MUTED, b"last key:");
-        surface.text(144, 164, 2, TEXT, &[last_key]);
+        surface.fill(24, 144, width - 48, 40, BACKGROUND);
+        let end = UI.draw(surface, 24, 146, MUTED, "Uptime  ");
+        UI_BOLD.draw(surface, end, 146, ACCENT, &line.as_str()[7..]);
+        let end = UI.draw(surface, 24, 166, MUTED, "Last key  ");
+        UI_BOLD.draw_bytes(surface, end, 166, TEXT, &[last_key]);
         if !window.show() {
             return 1;
         }

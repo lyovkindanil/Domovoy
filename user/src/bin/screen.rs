@@ -9,8 +9,8 @@
 #![no_std]
 #![no_main]
 
-use domovoy_user::draw::{Rect, Surface};
-use domovoy_user::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
+use domovoy_user::draw::{corner, Rect, Surface};
+use domovoy_user::text::{MONO, UI, UI_BOLD};
 use domovoy_user::*;
 
 const SCREEN: u64 = 0;
@@ -24,7 +24,8 @@ const DESKTOP_BOTTOM: u32 = 0x0B0E14;
 const PANEL: u32 = 0x1B212C;
 const WINDOW: u32 = 0x0D1017;
 const TITLE: u32 = 0x232A37;
-const TITLE_ACTIVE: u32 = 0x2C3545;
+const TITLE_ACTIVE: u32 = 0x2A3242;
+const EDGE: u32 = 0x465064;
 const BORDER: u32 = 0x343D4D;
 const SHADOW: u32 = 0x07090D;
 const TEXT: u32 = 0xE6E8EC;
@@ -32,12 +33,14 @@ const MUTED: u32 = 0x8A93A3;
 const ACCENT: u32 = 0xF2A65A;
 const GOOD: u32 = 0x6CCB8B;
 
-const SCALE: i32 = 2;
-const CELL_WIDTH: i32 = (GLYPH_WIDTH as i32 + 1) * SCALE;
-const CELL_HEIGHT: i32 = (GLYPH_HEIGHT as i32 + 2) * SCALE;
+/// Клетка терминала: шрифт с символами одной ширины.
+const CELL_WIDTH: i32 = 9;
+const CELL_HEIGHT: i32 = 19;
 const PANEL_HEIGHT: i32 = 52;
-const TITLE_HEIGHT: i32 = 36;
-const COLUMNS: usize = 96;
+const TITLE_HEIGHT: i32 = 38;
+/// Радиус скругления углов окна.
+const RADIUS: i32 = 10;
+const COLUMNS: usize = 128;
 const ROWS: usize = 64;
 const WINDOWS: usize = 8;
 const TERMINAL: usize = 0;
@@ -101,8 +104,8 @@ impl Terminal {
     fn draw(&self, surface: &Surface) {
         let (width, height) = (surface.width as i32, surface.height as i32);
         let columns = columns(surface);
-        let rows = ((height - 24 - CELL_HEIGHT - 12) / CELL_HEIGHT) as usize;
-        surface.fill(0, 0, width, height - CELL_HEIGHT - 20, WINDOW);
+        let rows = ((height - 12 - INPUT_HEIGHT) / CELL_HEIGHT) as usize;
+        surface.fill(0, 0, width, height - INPUT_HEIGHT, WINDOW);
         for row in 0..rows {
             let line = (self.current + ROWS - (rows - 1 - row)) % ROWS;
             let text = &self.lines[line][..self.lengths[line].min(columns)];
@@ -113,22 +116,22 @@ impl Terminal {
             } else {
                 TEXT
             };
-            surface.text(16, 12 + row as i32 * CELL_HEIGHT, SCALE, color, text);
+            MONO.draw_bytes(surface, 16, 10 + row as i32 * CELL_HEIGHT, color, text);
         }
         self.draw_input(surface);
     }
 
     /// Перерисовать только строку ввода. Возвращает её место на поверхности.
     fn draw_input(&self, surface: &Surface) -> Rect {
-        let (width, y) = (surface.width as i32, surface.height as i32 - CELL_HEIGHT - 20);
-        surface.fill(0, y, width, CELL_HEIGHT + 20, WINDOW);
+        let (width, y) = (surface.width as i32, surface.height as i32 - INPUT_HEIGHT);
+        surface.fill(0, y, width, INPUT_HEIGHT, WINDOW);
         surface.fill(16, y, width - 32, 1, BORDER);
-        surface.text(16, y + 12, SCALE, ACCENT, b">");
+        let start = MONO.draw_bytes(surface, 16, y + 11, ACCENT, b"> ");
         let shown = &self.input[..self.input_length.min(columns(surface) - 3)];
-        surface.text(16 + 2 * CELL_WIDTH, y + 12, SCALE, TEXT, shown);
+        let end = MONO.draw_bytes(surface, start, y + 11, TEXT, shown);
         // Курсор.
-        surface.fill(16 + (2 + shown.len() as i32) * CELL_WIDTH, y + 10, CELL_WIDTH - 2, CELL_HEIGHT - 2, ACCENT);
-        Rect::new(0, y, width, CELL_HEIGHT + 20)
+        surface.fill(end + 1, y + 11, CELL_WIDTH - 1, CELL_HEIGHT - 1, ACCENT);
+        Rect::new(0, y, width, INPUT_HEIGHT)
     }
 
     fn new_line(&mut self) {
@@ -136,6 +139,9 @@ impl Terminal {
         self.lengths[self.current] = 0;
     }
 }
+
+/// Высота строки ввода внизу терминала.
+const INPUT_HEIGHT: i32 = CELL_HEIGHT + 22;
 
 /// Сколько символов помещается в строке терминала.
 fn columns(surface: &Surface) -> usize {
@@ -147,6 +153,10 @@ fn surface_create(width: usize, height: usize) -> Option<Surface> {
     let memory = memory_create(((width * height * 4 + 4095) / 4096) as u64)?;
     Some(Surface::new(memory_map(memory)? as *mut u32, width, height))
 }
+
+/// Тень окна: на сколько точек она выходит за окно и насколько смещена вниз.
+const SHADOW_REACH: i32 = 18;
+const SHADOW_DROP: i32 = 6;
 
 struct Window {
     title: [u8; screen::TITLE_LENGTH],
@@ -179,7 +189,8 @@ impl Window {
     /// Место окна на экране вместе с рамкой и тенью.
     fn outline(&self) -> Rect {
         let (width, height) = self.size();
-        Rect::new(self.x - 1, self.y - 1, width + 10, TITLE_HEIGHT + height + 12)
+        let reach = SHADOW_REACH;
+        Rect::new(self.x - reach, self.y - reach, width + 2 * reach, TITLE_HEIGHT + height + 2 * reach + SHADOW_DROP)
     }
 
     /// Само окно: заголовок и содержимое.
@@ -252,33 +263,54 @@ impl Desktop {
             let Some(surface) = &window.surface else { continue };
             let active = index == self.active();
             let frame = window.frame();
-            self.back.fill(frame.x + 8, frame.y + 10, frame.width, frame.height, SHADOW);
-            self.back.fill(frame.x - 1, frame.y - 1, frame.width + 2, frame.height + 2, if active { MUTED } else { BORDER });
-            self.back.fill(frame.x, frame.y, frame.width, TITLE_HEIGHT, if active { TITLE_ACTIVE } else { TITLE });
-            self.back.text(frame.x + 16, frame.y + 11, 2, if active { TEXT } else { MUTED }, window.title());
+            // Мягкая тень: несколько полупрозрачных рамок, каждая шире предыдущей.
+            for layer in 1..=6 {
+                let reach = layer * SHADOW_REACH / 6;
+                let (left, right) = (frame.x - reach, frame.x + frame.width);
+                let (top, bottom) = (frame.y - reach + SHADOW_DROP, frame.y + frame.height);
+                let alpha = if active { 16 } else { 9 };
+                self.back.blend_fill(left, top, frame.width + 2 * reach, frame.y - top, SHADOW, alpha);
+                self.back.blend_fill(left, bottom, frame.width + 2 * reach, reach + SHADOW_DROP, SHADOW, alpha);
+                self.back.blend_fill(left, frame.y.max(top), reach, bottom - frame.y.max(top), SHADOW, alpha);
+                self.back.blend_fill(right, frame.y.max(top), reach, bottom - frame.y.max(top), SHADOW, alpha);
+            }
+            let edge = if active { EDGE } else { BORDER };
+            self.back.round_fill(frame.x - 1, frame.y - 1, frame.width + 2, frame.height + 2, RADIUS + 1, corner::ALL, edge);
+            let title = if active { TITLE_ACTIVE } else { TITLE };
+            self.back.round_fill(frame.x, frame.y, frame.width, TITLE_HEIGHT, RADIUS, corner::TOP, title);
+            let ink = if active { TEXT } else { MUTED };
+            UI_BOLD.draw_bytes(&self.back, frame.x + 16, frame.y + 10, ink, window.title());
             // Кнопки окна, как в Windows: свернуть, развернуть, закрыть.
-            let buttons = frame.x + frame.width - 108;
-            self.back.text(buttons + 8, frame.y + 11, 2, MUTED, b"_");
-            self.back.fill(buttons + 44, frame.y + 12, 12, 12, MUTED);
-            self.back.fill(buttons + 46, frame.y + 14, 8, 8, if active { TITLE_ACTIVE } else { TITLE });
-            self.back.text(buttons + 80, frame.y + 11, 2, MUTED, b"x");
-            self.back.blit(frame.x, frame.y + TITLE_HEIGHT, surface);
+            let (right, middle) = (frame.x + frame.width, frame.y + TITLE_HEIGHT / 2);
+            self.back.fill(right - 99, middle, 10, 1, MUTED);
+            self.back.fill(right - 63, middle - 5, 10, 10, MUTED);
+            self.back.fill(right - 62, middle - 4, 8, 8, title);
+            for step in 0..10 {
+                for (x, y) in [(right - 27 + step, middle - 5 + step), (right - 18 - step, middle - 5 + step)] {
+                    self.back.blend(x, y, ink, 255);
+                    self.back.blend(x + 1, y, ink, 90);
+                    self.back.blend(x - 1, y, ink, 90);
+                }
+            }
+            self.back.blit_rounded(frame.x, frame.y + TITLE_HEIGHT, surface, RADIUS, corner::BOTTOM);
         }
 
         // Панель задач внизу, поверх окон: кнопка системы, открытые окна, часы.
         let panel = height - PANEL_HEIGHT;
         self.back.fill(0, panel, width, PANEL_HEIGHT, PANEL);
         self.back.fill(0, panel, width, 1, BORDER);
-        self.back.fill(16, panel + 10, 128, 32, ACCENT);
-        self.back.text(32, panel + 19, 2, 0x1A1206, b"Domovoy");
+        self.back.round_fill(16, panel + 9, 128, 34, 9, corner::ALL, ACCENT);
+        let label = "Domovoy";
+        UI_BOLD.draw(&self.back, 16 + (128 - UI_BOLD.width(label)) / 2, panel + 17, 0x1A1206, label);
         let mut left = TASKS_LEFT;
         for index in (0..WINDOWS).filter(|&index| self.is_shown(index)) {
-            if index == self.active() {
-                self.back.fill(left, panel + 10, TASK_STEP - 12, 32, TITLE);
-                self.back.fill(left, panel + 46, TASK_STEP - 12, 3, ACCENT);
+            let active = index == self.active();
+            if active {
+                self.back.round_fill(left, panel + 9, TASK_STEP - 12, 34, 9, corner::ALL, TITLE_ACTIVE);
+                self.back.round_fill(left + (TASK_STEP - 12) / 2 - 12, panel + 46, 24, 3, 1, corner::ALL, ACCENT);
             }
             let title = self.window(index).title();
-            self.back.text(left + 16, panel + 19, 2, if index == self.active() { TEXT } else { MUTED }, &title[..title.len().min(9)]);
+            UI.draw_bytes(&self.back, left + 16, panel + 17, if active { TEXT } else { MUTED }, &title[..title.len().min(12)]);
             left += TASK_STEP;
         }
         let seconds = time() / 100;
@@ -287,7 +319,7 @@ impl Desktop {
             &mut clock,
             format_args!("up {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60),
         );
-        self.back.text(width - 172, panel + 19, 2, MUTED, clock.as_str().as_bytes());
+        UI.draw(&self.back, width - 16 - UI.width(clock.as_str()), panel + 17, MUTED, clock.as_str());
 
         self.present(area);
     }
@@ -478,7 +510,7 @@ impl Desktop {
             if index != TERMINAL {
                 post(window.events, screen::event::CLICK | ((y - frame.y - TITLE_HEIGHT) as u64) << 16 | (x - frame.x) as u64);
             }
-        } else if x >= frame.x + frame.width - 36 {
+        } else if x >= frame.x + frame.width - 40 {
             // Кнопка закрытия. Терминал — часть самой службы, он не закрывается.
             if index != TERMINAL {
                 self.close(index);
@@ -496,7 +528,7 @@ pub fn main() -> u64 {
         return 1;
     }
     let (width, height) = (screen.width, screen.height);
-    let terminal_width = (width - 80).min(32 + COLUMNS * CELL_WIDTH as usize);
+    let terminal_width = (width - 80).min(34 + COLUMNS * CELL_WIDTH as usize);
     let terminal_height = height - PANEL_HEIGHT as usize - 64 - TITLE_HEIGHT as usize;
     let (Some(back), Some(terminal)) = (surface_create(width, height), surface_create(terminal_width, terminal_height))
     else {

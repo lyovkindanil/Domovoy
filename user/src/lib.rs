@@ -14,7 +14,7 @@ pub const NONE: u64 = u64::MAX;
 
 /// Что разрешает право на канал.
 pub mod draw;
-pub mod font;
+pub mod text;
 
 pub mod rights {
     pub const SEND: u64 = 1;
