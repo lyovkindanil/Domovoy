@@ -71,6 +71,11 @@ pub fn main() -> u64 {
                 say!("quitting and leaving the window behind");
                 return 0;
             }
+            if last_key == b's' {
+                // Проверка защиты: менять настройки системы этой программе
+                // не разрешено, служба экрана должна отказать.
+                window.set(screen::setting::HALF_DAY, 1);
+            }
             if last_key.is_ascii_graphic() {
                 say!("key {}", last_key as char);
             }

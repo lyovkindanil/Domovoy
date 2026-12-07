@@ -17,6 +17,12 @@ const NET_REPLIES: u64 = 5;
 /// Право открывать окна: оболочка передаёт его программам, запущенным
 /// командой open.
 const WINDOWS: u64 = 6;
+/// Право на настройки системы: оболочка возвращает по нему сохранённые
+/// настройки и передаёт его только программе настроек.
+const SETTINGS: u64 = 7;
+/// Файл с настройками и программа, которой разрешено их менять.
+const SETTINGS_FILE: &str = "settings.dat";
+const SETTINGS_PROGRAM: &str = "settings";
 
 const NAME: usize = 48;
 
@@ -42,6 +48,32 @@ impl Shell {
             return None;
         }
         receive(FILES).filter(|&reply| reply != files::FAILED)
+    }
+
+    /// Право, с которым программа открывает окна: у программы настроек оно
+    /// особое, у остальных — обычное.
+    fn windows_for(name: &str) -> u64 {
+        if name == SETTINGS_PROGRAM { SETTINGS } else { WINDOWS }
+    }
+
+    /// Вернуть настройки, сохранённые на диске в прошлый раз.
+    fn load_settings(&mut self) {
+        if self.request(files::READ, 0, SETTINGS_FILE) != Some(2) {
+            return;
+        }
+        let (zone, half_day) = (self.shared[files::DATA] as u64, self.shared[files::DATA + 1] as u64 & 1);
+        send(SETTINGS, screen::SETTING | screen::setting::ZONE << 16 | zone);
+        send(SETTINGS, screen::SETTING | screen::setting::HALF_DAY << 16 | half_day);
+        say!("settings loaded from disk");
+    }
+
+    /// Служба экрана сообщила новые настройки: кладём их на диск.
+    fn save_settings(&mut self, word: u64) {
+        self.shared[files::DATA..files::DATA + 2].copy_from_slice(&[word as u8, (word >> 8 & 1) as u8]);
+        match self.request(files::WRITE, 2, SETTINGS_FILE) {
+            Some(_) => say!("settings saved"),
+            None => say!("cannot save settings"),
+        }
     }
 
     fn list(&mut self) {
@@ -160,7 +192,7 @@ impl Shell {
                 None => say!("usage: write NAME TEXT"),
             },
             "run" => self.run(rest, NONE),
-            "open" => self.run(rest, WINDOWS),
+            "open" => self.run(rest, Self::windows_for(rest)),
             "ping" => self.ping(rest),
             "repeat" => self.repeat(rest),
             "mem" => say!("memory in use: {} KiB", memory_in_use()),
@@ -175,6 +207,7 @@ pub fn main() -> u64 {
     let Some(ticks) = endpoint_create() else { return 1 };
     let mut shell = Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, ticks };
     say!("ready, type help and press enter");
+    shell.load_settings();
 
     let mut line = [0u8; 96];
     let mut length = 0;
@@ -182,8 +215,12 @@ pub fn main() -> u64 {
         if key & screen::LAUNCH != 0 {
             // Программу выбрали в меню «Пуск»: запускаем её с правом на окна.
             if let Some(name) = screen::PROGRAMS.get((key & 0xFF) as usize) {
-                shell.run(name, WINDOWS);
+                shell.run(name, Shell::windows_for(name));
             }
+            continue;
+        }
+        if key & screen::SAVE != 0 {
+            shell.save_settings(key);
             continue;
         }
         match key as u8 {

@@ -145,6 +145,7 @@ pub fn main() -> u64 {
                         derive(net_inbox, rights::SEND).unwrap_or(NONE),
                         derive(net_replies, rights::RECEIVE).unwrap_or(NONE),
                         windows,
+                        derive_badged(screen_inbox, rights::SEND, screen::BADGE_SETTINGS).unwrap_or(NONE),
                     ],
                 )
                 .is_some();

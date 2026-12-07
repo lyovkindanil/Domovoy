@@ -165,6 +165,8 @@ struct Window {
     badge: u64,
     /// Окно системной программы: его нельзя закрыть.
     system: bool,
+    /// Окно открыто по праву на настройки: его программа может их менять.
+    trusted: bool,
     /// Окно свёрнуто: его нет на экране, но оно есть на панели задач.
     minimized: bool,
     /// Окно развёрнуто на весь экран: здесь его прежние место и размер.
@@ -543,7 +545,8 @@ impl Desktop {
 
     /// Программа просит окно: запоминаем её канал и выдаём право окна. У
     /// права своя метка, по ней служба узнаёт сообщения именно этой программы.
-    fn open(&mut self, events: u64, system: bool) {
+    fn open(&mut self, events: u64, opener: u64) {
+        let (system, trusted) = (opener == screen::BADGE_SYSTEM, opener == screen::BADGE_SETTINGS);
         let badge = screen::BADGE_WINDOWS + self.opened;
         let link = derive_badged(INBOX, rights::SEND, badge);
         let free = self.windows.iter().position(|window| window.is_none());
@@ -562,6 +565,7 @@ impl Desktop {
                     memory: NONE,
                     badge,
                     system,
+                    trusted,
                     minimized: false,
                     restore: None,
                     place: None,
@@ -650,8 +654,18 @@ impl Desktop {
         say!("window {} {}", window.name(), reason);
     }
 
-    /// Программа меняет настройку системы. Пока это может любая программа с
-    /// окном; отдельное право на настройки появится вместе с их хранением.
+    /// Настройку меняет программа из окна, открытого по праву на настройки.
+    /// Остальным отказываем. Новые настройки уходят оболочке на сохранение.
+    fn set_from(&mut self, index: usize, key: u64, value: u64) {
+        if !self.window(index).trusted {
+            say!("window {} may not change settings", self.window(index).name());
+            return;
+        }
+        self.set(key, value);
+        let zone = (self.zone - screen::setting::ZONE_MIN) as u64;
+        post(KEYS, screen::SAVE | (self.half_day as u64) << 8 | zone);
+    }
+
     fn set(&mut self, key: u64, value: u64) {
         use screen::setting::{HALF_DAY, ZONE, ZONE_MAX, ZONE_MIN};
         match key {
@@ -849,7 +863,7 @@ pub fn main() -> u64 {
             // окно; память окна и перерисовка принимаются по праву этого окна.
             let owned = desktop.owned(message.badge).filter(|_| message.badge >= screen::BADGE_WINDOWS);
             match (message.right, owned) {
-                (Some(right), _) if word & screen::OPEN != 0 => desktop.open(right, message.badge == screen::BADGE_SYSTEM),
+                (Some(right), _) if word & screen::OPEN != 0 => desktop.open(right, message.badge),
                 (Some(right), Some(index)) if word & screen::SURFACE != 0 => {
                     desktop.attach(index, (word & 0xFFFF) as usize, (word >> 16 & 0xFFFF) as usize, right)
                 }
@@ -865,7 +879,11 @@ pub fn main() -> u64 {
                     }
                 }
                 (None, Some(index)) if word & screen::CLOSE != 0 => desktop.remove(index, "closed by its program"),
-                (None, Some(_)) if word & screen::SETTING != 0 => desktop.set(word >> 16 & 0xFF, word & 0xFFFF),
+                (None, Some(index)) if word & screen::SETTING != 0 => desktop.set_from(index, word >> 16 & 0xFF, word & 0xFFFF),
+                // Оболочка возвращает настройки, сохранённые на диске.
+                (None, None) if word & screen::SETTING != 0 && message.badge == screen::BADGE_SETTINGS => {
+                    desktop.set(word >> 16 & 0xFF, word & 0xFFFF)
+                }
                 _ => {}
             }
             continue;

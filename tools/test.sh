@@ -79,6 +79,9 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[screen\] window About opened" 40 || true
     monitor "sendkey k"
     wait_for "\[about\] key k" 20 || true
+    # Обычной программе менять настройки системы нельзя.
+    monitor "sendkey s"
+    wait_for "window About may not change settings" 20 || true
     # Мышь: щелчок по окну терминала делает его активным, кнопка на панели
     # задач возвращает наверх окно About, затем его тащат за заголовок и
     # закрывают кнопкой в углу.
@@ -118,7 +121,13 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "time zone set to UTC+02:00" 20 || true
     monitor "mouse_move -12 68" "mouse_button 1" "mouse_button 0"
     wait_for "clock shows 12 hours" 20 || true
-    monitor "mouse_move -88 -64" "sendkey q"
+    # Возвращаем всё как было: настройки хранятся на диске, а он общий
+    # для всех запусков проверки.
+    monitor "mouse_move -88 -64" "sendkey minus" "sendkey minus" "sendkey h"
+    wait_for "clock shows 24 hours" 20 || true
+    wait_for "settings saved.*settings saved.*settings saved.*settings saved.*settings saved.*settings saved" 1 || true
+    sleep 1
+    monitor "sendkey q"
     wait_for "window Settings closed by its program" 20 || true
     sleep 1
     # Окно закрыто, его программа завершилась: память окна тоже возвращена.
@@ -183,6 +192,10 @@ expected=(
     "\[screen\] time zone set to UTC+01:00"
     "\[screen\] time zone set to UTC+02:00"
     "\[screen\] clock shows 12 hours"
+    "\[screen\] window About may not change settings"
+    "\[screen\] time zone set to UTC+00:00"
+    "\[screen\] clock shows 24 hours"
+    "\[shell\] settings saved"
     "\[screen\] window Settings closed by its program"
     "\[screen\] window Terminal restored"
     "\[screen\] window About placed at 7[0-9][0-9], 2[0-9][0-9]"

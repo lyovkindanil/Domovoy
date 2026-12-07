@@ -44,7 +44,7 @@ impl Settings {
         ui::card(surface, CLOCK_CARD);
         ui::caption(surface, CLOCK_CARD.x + 16, CLOCK_CARD.y + 9, "12-hour clock", "Show time as 1:30 PM");
         self.half_day.draw(surface);
-        UI.draw(surface, 24, 208, theme::MUTED, "Changes apply at once. They are not saved yet.");
+        UI.draw(surface, 24, 208, theme::MUTED, "Changes apply at once. They are kept on disk.");
     }
 
     fn shift(&mut self, hours: i32) -> bool {
