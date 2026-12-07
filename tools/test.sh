@@ -83,6 +83,12 @@ if wait_for "domovoy: boot ok" 240; then
     # Окно закрыто: клавиши снова идут оболочке.
     type_line "help"
     wait_for "\[shell\] commands: help" 20 || true
+    # Программа завершается, не закрыв окно: служба экрана убирает его сама.
+    type_line "open about"
+    wait_for "\[about\] window opened" 40 || true
+    sleep 1
+    monitor "sendkey q"
+    wait_for "its program is gone" 20 || true
 fi
 monitor "quit" 2>/dev/null || true
 wait "$QEMU" 2>/dev/null || true
@@ -111,6 +117,8 @@ expected=(
     "\[about\] window closed, exiting"
     "task 'about' exited with code 0"
     "\[shell\] commands: help, ls"
+    "\[about\] quitting and leaving the window behind"
+    "\[screen\] window About removed, its program is gone"
     "\[pci\] port outside the granted range: denied"
     "\[pci\] [0-9]* devices found"
     "\[shell\]   hello ([0-9]* bytes)"

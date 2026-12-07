@@ -37,12 +37,12 @@ pub fn main() -> u64 {
 
     // Служба экрана забирает экран у ядра и рисует рабочий стол. В её канал
     // пишут драйвер клавиатуры и мыши и программы с окнами; по метке права
-    // служба отличает одних от других. Набранное в окне терминала она
-    // передаёт оболочке.
+    // служба отличает одних от других, а каждому окну выдаёт право со своей
+    // меткой. Набранное в окне терминала она передаёт оболочке.
     const SCREEN: u64 = 3;
     let (Some(screen_inbox), Some(keys)) = (endpoint_create(), endpoint_create()) else { return 1 };
     let rights = [
-        derive(screen_inbox, rights::RECEIVE),
+        derive(screen_inbox, rights::RECEIVE | rights::SEND),
         derive_badged(screen_inbox, rights::SEND, screen::BADGE_INPUT),
         derive_badged(screen_inbox, rights::SEND, screen::BADGE_CLIENT),
         derive(keys, rights::SEND),

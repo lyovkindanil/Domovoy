@@ -171,6 +171,8 @@ struct Window {
     /// служба отказывается, когда окно закрыто. У терминала их нет.
     events: u64,
     memory: u64,
+    /// Метка права, выданного программе этого окна.
+    badge: u64,
 }
 
 impl Window {
@@ -213,6 +215,9 @@ struct Desktop {
     buttons: u64,
     /// Окно, которое сейчас тащат мышью, и место, за которое его держат.
     dragged: Option<(usize, i32, i32)>,
+    /// Сколько окон открыто за всё время: из этого числа получается метка
+    /// права очередного окна, и метки не повторяются.
+    opened: u64,
 }
 
 impl Desktop {
@@ -389,10 +394,15 @@ impl Desktop {
         say!("active window: {}", self.window(index).name());
     }
 
-    /// Программа просит окно: запоминаем её канал и сообщаем номер окна.
+    /// Программа просит окно: запоминаем её канал и выдаём право окна. У
+    /// права своя метка, по ней служба узнаёт сообщения именно этой программы.
     fn open(&mut self, events: u64) {
-        match self.windows.iter().position(|window| window.is_none()) {
-            Some(index) if post(events, screen::event::OPENED | index as u64) => {
+        let badge = screen::BADGE_WINDOWS + self.opened;
+        let link = derive_badged(INBOX, rights::SEND, badge);
+        let free = self.windows.iter().position(|window| window.is_none());
+        match (free, link) {
+            (Some(index), Some(link)) if post_right(events, screen::event::OPENED, link) => {
+                self.opened += 1;
                 self.windows[index] = Some(Window {
                     title: [0; screen::TITLE_LENGTH],
                     title_length: 0,
@@ -401,6 +411,7 @@ impl Desktop {
                     surface: None,
                     events,
                     memory: NONE,
+                    badge,
                 });
             }
             _ => {
@@ -408,6 +419,14 @@ impl Desktop {
                 drop_right(events);
             }
         }
+        if let Some(link) = link {
+            drop_right(link);
+        }
+    }
+
+    /// Окно, программе которого выдано право с такой меткой.
+    fn owned(&self, badge: u64) -> Option<usize> {
+        self.windows.iter().position(|window| window.as_ref().is_some_and(|window| window.badge == badge))
     }
 
     /// Программа отдала память окна: проверяем её и показываем окно.
@@ -439,8 +458,8 @@ impl Desktop {
         say!("window {} opened, {}x{}", self.window(index).name(), width, height);
     }
 
-    /// Пользователь закрыл окно: убираем его и сообщаем программе.
-    fn close(&mut self, index: usize) {
+    /// Убрать окно: его закрыл пользователь или его программы больше нет.
+    fn remove(&mut self, index: usize, reason: &str) {
         let Some(window) = self.windows[index].take() else { return };
         post(window.events, screen::event::CLOSED);
         drop_right(window.events);
@@ -448,10 +467,21 @@ impl Desktop {
         if let Some(place) = self.order[..self.shown].iter().position(|&shown| shown == index) {
             self.order.copy_within(place + 1..self.shown, place);
             self.shown -= 1;
+            self.dragged = None;
+            self.compose(self.back.bounds());
         }
-        self.dragged = None;
-        self.compose(self.back.bounds());
-        say!("window {} closed", window.name());
+        say!("window {} {}", window.name(), reason);
+    }
+
+    /// Убрать окна программ, которые завершились, не закрыв их: канал такой
+    /// программы закрыт, и право писать в него больше не действует.
+    fn sweep(&mut self) {
+        for index in 0..WINDOWS {
+            let orphaned = matches!(&self.windows[index], Some(window) if window.events != NONE && !right_alive(window.events));
+            if orphaned {
+                self.remove(index, "removed, its program is gone");
+            }
+        }
     }
 
     /// Движение мыши или нажатие её кнопок.
@@ -513,7 +543,7 @@ impl Desktop {
         } else if x >= frame.x + frame.width - 40 {
             // Кнопка закрытия. Терминал — часть самой службы, он не закрывается.
             if index != TERMINAL {
-                self.close(index);
+                self.remove(index, "closed");
             }
         } else {
             self.dragged = Some((index, x - frame.x, y - frame.y));
@@ -545,9 +575,10 @@ pub fn main() -> u64 {
         pointer: (width as i32 / 2, height as i32 / 2),
         buttons: 0,
         dragged: None,
+        opened: 0,
     };
     desktop.windows[TERMINAL] =
-        Some(Window { title, title_length: 8, x: 40, y: 32, surface: Some(terminal), events: NONE, memory: NONE });
+        Some(Window { title, title_length: 8, x: 40, y: 32, surface: Some(terminal), events: NONE, memory: NONE, badge: 0 });
     // Поверхность терминала живёт всё время работы службы.
     let terminal = {
         let surface = desktop.window(TERMINAL).surface.as_ref().unwrap_or_else(|| exit(2));
@@ -575,6 +606,7 @@ pub fn main() -> u64 {
                 desktop.compose(desktop.window(TERMINAL).frame());
             }
             if word & note::TIMER != 0 {
+                desktop.sweep();
                 // Часы на панели задач.
                 let panel = desktop.panel();
                 desktop.compose(Rect::new(panel.width - 180, panel.y, 180, panel.height));
@@ -584,20 +616,21 @@ pub fn main() -> u64 {
         }
 
         if message.badge != screen::BADGE_INPUT {
-            // Сообщения программ: просьба об окне, память окна, перерисовка.
-            let index = (word >> 32 & 0xFF) as usize;
-            match message.right {
-                Some(right) if word & screen::OPEN != 0 => desktop.open(right),
-                Some(right) if word & screen::SURFACE != 0 => {
+            // Сообщения программ. По общему праву можно только попросить
+            // окно; память окна и перерисовка принимаются по праву этого окна.
+            let owned = desktop.owned(message.badge).filter(|_| message.badge >= screen::BADGE_WINDOWS);
+            match (message.right, owned) {
+                (Some(right), _) if word & screen::OPEN != 0 => desktop.open(right),
+                (Some(right), Some(index)) if word & screen::SURFACE != 0 => {
                     desktop.attach(index, (word & 0xFFFF) as usize, (word >> 16 & 0xFFFF) as usize, right)
                 }
-                Some(right) => {
+                (Some(right), _) => {
                     drop_right(right);
                 }
-                None if word & screen::DAMAGE != 0 && index != TERMINAL && index < WINDOWS && desktop.is_shown(index) => {
+                (None, Some(index)) if word & screen::DAMAGE != 0 && desktop.is_shown(index) => {
                     desktop.compose(desktop.window(index).frame())
                 }
-                None => {}
+                _ => {}
             }
             continue;
         }

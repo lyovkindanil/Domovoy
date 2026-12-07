@@ -66,6 +66,11 @@ pub fn main() -> u64 {
         }
         if word & event::KEY != 0 {
             last_key = word as u8;
+            if last_key == b'q' {
+                // Выходим, не закрыв окно: служба экрана уберёт его сама.
+                say!("quitting and leaving the window behind");
+                return 0;
+            }
             if last_key.is_ascii_graphic() {
                 say!("key {}", last_key as char);
             }

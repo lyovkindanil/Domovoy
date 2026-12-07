@@ -62,6 +62,7 @@ const SYSCALL_SEND_RIGHT: u64 = 27;
 const SYSCALL_POST: u64 = 28;
 const SYSCALL_MEMORY_SIZE: u64 = 29;
 const SYSCALL_RIGHT_DROP: u64 = 30;
+const SYSCALL_RIGHT_CHECK: u64 = 31;
 /// Сколько сообщений, отправленных без ожидания, может лежать в канале.
 const POST_QUEUE_LENGTH: usize = 64;
 const SYSCALL_INTERRUPT_DONE: u64 = 21;
@@ -192,7 +193,7 @@ struct Endpoint {
     /// Тик, на котором в канал придёт уведомление таймера; 0 — таймер не заведён.
     timer_at: u64,
     /// Сообщения, отправленные без ожидания получателя.
-    queue: VecDeque<(u64, u32)>,
+    queue: VecDeque<(u64, u32, Option<Right>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -516,6 +517,7 @@ impl Kernel {
         let name = &self.tasks[self.current[self.cpu]].name;
         let _ = writeln!(self.log, "[kernel] task '{}' killed: {} at {:#x}", name, reason, address);
         self.tasks[self.current[self.cpu]].state = TaskState::Dead;
+        self.release_rights(self.current[self.cpu]);
         self.tasks_killed += 1;
         self.publish(EVENT_TASK_KILLED, self.current[self.cpu]);
         self.schedule();
@@ -614,6 +616,21 @@ impl Kernel {
                 let rights = &mut self.tasks[self.current[self.cpu]].rights;
                 let dropped = rights.get_mut(trap.rdi as usize).and_then(|slot| slot.take());
                 trap.rax = if dropped.is_some() { 0 } else { DENIED };
+                if let Some(right) = dropped {
+                    self.close_if_orphaned(right);
+                }
+            }
+            SYSCALL_RIGHT_CHECK => {
+                // Действует ли ещё право: канал, на который оно указывает,
+                // мог быть закрыт. Так служба узнаёт, что клиента больше нет.
+                let right = self.tasks[self.current[self.cpu]].rights.get(trap.rdi as usize).copied().flatten();
+                let alive = right.is_some_and(|right| match right.object {
+                    Object::Endpoint { index, generation } => {
+                        self.endpoints[index].alive && self.endpoints[index].generation == generation
+                    }
+                    _ => true,
+                });
+                trap.rax = if alive { 0 } else { DENIED };
             }
             SYSCALL_RECEIVE => self.syscall_receive(trap),
             SYSCALL_EXIT => self.syscall_exit(trap),
@@ -733,12 +750,19 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         }
+        // Вместе со словом можно передать право (его номер в RDX).
+        let right = self.tasks[self.current[self.cpu]].rights.get(trap.rdx as usize).copied().flatten();
+        if trap.rdx != DENIED && right.is_none() {
+            self.rights_denied += 1;
+            trap.rax = DENIED;
+            return;
+        }
         let badge = self.badge(trap.rdi);
         trap.rax = 0;
         match self.tasks.iter().position(|task| task.state == TaskState::Receiving(endpoint)) {
-            Some(receiver) => self.deliver(receiver, trap.rsi, None, badge),
+            Some(receiver) => self.deliver(receiver, trap.rsi, right, badge),
             None if self.endpoints[endpoint].queue.len() < POST_QUEUE_LENGTH => {
-                self.endpoints[endpoint].queue.push_back((trap.rsi, badge))
+                self.endpoints[endpoint].queue.push_back((trap.rsi, badge, right))
             }
             None => trap.rax = DENIED,
         }
@@ -758,9 +782,10 @@ impl Kernel {
             self.endpoints[endpoint].notes = 0;
             return;
         }
-        if let Some((word, badge)) = self.endpoints[endpoint].queue.pop_front() {
+        if let Some((word, badge, right)) = self.endpoints[endpoint].queue.pop_front() {
             trap.rax = 0;
             trap.rdx = word;
+            trap.r8 = right.and_then(|right| self.add_right(right)).unwrap_or(DENIED);
             trap.r9 = badge as u64;
             return;
         }
@@ -794,6 +819,7 @@ impl Kernel {
         let name = &self.tasks[self.current[self.cpu]].name;
         let _ = writeln!(self.log, "[kernel] task '{}' exited with code {}", name, trap.rdi);
         self.tasks[self.current[self.cpu]].state = TaskState::Dead;
+        self.release_rights(self.current[self.cpu]);
         self.publish(EVENT_TASK_EXITED, self.current[self.cpu]);
         self.schedule();
     }
@@ -851,21 +877,56 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         };
+        self.endpoints_closed += 1;
+        self.revoked_uses += self.close_endpoint(index);
+        self.publish(EVENT_ENDPOINT_CLOSED, self.current[self.cpu]);
+        trap.rax = 0;
+    }
+
+    /// Закрыть канал: права на него перестают действовать, ждавшие на нём
+    /// задачи получают отказ. Возвращает число таких задач.
+    fn close_endpoint(&mut self, index: usize) -> u64 {
         self.endpoints[index].alive = false;
         self.endpoints[index].generation += 1;
         self.endpoints[index].notes = 0;
         self.endpoints[index].timer_at = 0;
         self.endpoints[index].queue.clear();
-        self.endpoints_closed += 1;
+        let mut refused = 0;
         for task in self.tasks.iter_mut() {
             if task.state == TaskState::Sending(index) || task.state == TaskState::Receiving(index) {
                 unsafe { (*task.frame).rax = DENIED };
                 task.state = TaskState::Ready;
-                self.revoked_uses += 1;
+                refused += 1;
             }
         }
-        self.publish(EVENT_ENDPOINT_CLOSED, self.current[self.cpu]);
-        trap.rax = 0;
+        refused
+    }
+
+    /// Задача завершилась: её права исчезают вместе с ней.
+    fn release_rights(&mut self, task: usize) {
+        self.tasks[task].outgoing_right = None;
+        for right in core::mem::take(&mut self.tasks[task].rights).into_iter().flatten() {
+            self.close_if_orphaned(right);
+        }
+    }
+
+    /// Права больше нет. Если это было последнее право читать из канала,
+    /// канал закрывается: писать в него уже некому, и те, кто держит право
+    /// на отправку, узнают об этом по отказу.
+    fn close_if_orphaned(&mut self, gone: Right) {
+        let Object::Endpoint { index, generation } = gone.object else { return };
+        let endpoint = &self.endpoints[index];
+        if gone.allowed & RIGHT_RECEIVE == 0 || !endpoint.alive || endpoint.generation != generation {
+            return;
+        }
+        let reads = |right: &Right| right.object == gone.object && right.allowed & RIGHT_RECEIVE != 0;
+        let held = self.tasks.iter().filter(|task| task.state != TaskState::Dead).any(|task| {
+            task.rights.iter().flatten().any(reads) || task.outgoing_right.as_ref().is_some_and(reads)
+        });
+        let queued = self.endpoints.iter().any(|endpoint| endpoint.queue.iter().any(|entry| entry.2.as_ref().is_some_and(reads)));
+        if !held && !queued {
+            self.close_endpoint(index);
+        }
     }
 
     fn syscall_spawn(&mut self, trap: &mut TrapFrame) {

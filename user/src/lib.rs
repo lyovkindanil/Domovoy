@@ -79,6 +79,7 @@ const SYS_SEND_RIGHT: u64 = 27;
 const SYS_POST: u64 = 28;
 const SYS_MEMORY_SIZE: u64 = 29;
 const SYS_RIGHT_DROP: u64 = 30;
+const SYS_RIGHT_CHECK: u64 = 31;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -157,7 +158,18 @@ pub fn send_right(right: u64, word: u64, passed: u64) -> bool {
 /// Отправить слово в канал, не дожидаясь получателя. Отказ, если очередь
 /// канала полна.
 pub fn post(right: u64, word: u64) -> bool {
-    syscall(SYS_POST, right, word, 0, 0).0 == 0
+    syscall(SYS_POST, right, word, NONE, 0).0 == 0
+}
+
+/// То же вместе с копией одного из своих прав.
+pub fn post_right(right: u64, word: u64, passed: u64) -> bool {
+    syscall(SYS_POST, right, word, passed, 0).0 == 0
+}
+
+/// Действует ли ещё право. Право на канал перестаёт действовать, когда
+/// канал закрыт или из него больше некому читать.
+pub fn right_alive(right: u64) -> bool {
+    syscall(SYS_RIGHT_CHECK, right, 0, 0, 0).0 == 0
 }
 
 /// Новое право на тот же канал с меткой: получатель увидит её у каждого
@@ -313,27 +325,31 @@ pub mod screen {
     /// Метка права драйвера клавиатуры и мыши: нажатия и движения служба
     /// экрана принимает только от него.
     pub const BADGE_INPUT: u64 = 1;
-    /// Метка права обычных программ.
+    /// Метка права обычных программ: по нему можно только попросить окно.
     pub const BADGE_CLIENT: u64 = 2;
+    /// С этого числа начинаются метки окон. Вместе с номером окна программа
+    /// получает право с такой меткой и дальше говорит о своём окне по нему:
+    /// выдать себя за хозяина чужого окна она не может.
+    pub const BADGE_WINDOWS: u64 = 256;
 
     /// От драйвера. Движение мыши: смещение по горизонтали в битах 0–15, по
     /// вертикали в битах 16–31 (оба со знаком, вниз — плюс), кнопки в 32–34.
     /// Слова без признаков от драйвера — набранные символы.
     pub const POINTER: u64 = 1 << 40;
-    /// Программа перерисовала своё окно; номер окна в битах 32–39.
+    /// Программа перерисовала своё окно. Отправляется по праву окна.
     pub const DAMAGE: u64 = 1 << 41;
     /// Программа просит окно. С сообщением приходит право писать в канал
-    /// программы: туда придёт номер окна и затем его события.
+    /// программы: туда придёт право окна и затем события окна.
     pub const OPEN: u64 = 1 << 42;
     /// Программа отдаёт память окна: с сообщением приходит право на неё.
-    /// Ширина в битах 0–15, высота в 16–31, номер окна в 32–39. Сразу за
-    /// точками в памяти лежит заголовок окна.
+    /// Отправляется по праву окна. Ширина в битах 0–15, высота в 16–31.
+    /// Сразу за точками в памяти лежит заголовок окна.
     pub const SURFACE: u64 = 1 << 43;
     pub const TITLE_LENGTH: usize = 32;
 
     /// Что служба экрана пишет в канал программы.
     pub mod event {
-        /// Окно заведено; его номер в младших битах.
+        /// Окно заведено; с сообщением приходит право окна.
         pub const OPENED: u64 = 1 << 40;
         /// Окно завести нельзя: их слишком много.
         pub const REFUSED: u64 = 1 << 41;
@@ -351,8 +367,8 @@ pub mod screen {
         pub surface: Surface,
         /// Канал, в который приходят события окна (и можно завести таймер).
         pub events: u64,
-        screen: u64,
-        number: u64,
+        /// Право окна: по нему программа говорит со службой экрана о нём.
+        link: u64,
     }
 
     impl Window {
@@ -362,23 +378,20 @@ pub mod screen {
             let reply_to = derive(events, rights::SEND)?;
             let asked = send_right(screen, OPEN, reply_to);
             drop_right(reply_to);
-            let reply = if asked { receive(events)? } else { return None };
-            if reply & event::OPENED == 0 {
-                return None;
-            }
-            let number = reply & 0xFF;
+            let reply = if asked { receive_message(events)? } else { return None };
+            let link = reply.right.filter(|_| reply.word & event::OPENED != 0)?;
             let bytes = width * height * 4;
             let memory = memory_create(((bytes + TITLE_LENGTH + 4095) / 4096) as u64)?;
             let pixels = memory_map(memory)?;
             let title = &title.as_bytes()[..title.len().min(TITLE_LENGTH - 1)];
             unsafe { core::ptr::copy_nonoverlapping(title.as_ptr(), pixels.add(bytes), title.len()) };
-            let shown = send_right(screen, SURFACE | number << 32 | (height as u64) << 16 | width as u64, memory);
-            shown.then_some(Window { surface: Surface::new(pixels as *mut u32, width, height), events, screen, number })
+            let shown = send_right(link, SURFACE | (height as u64) << 16 | width as u64, memory);
+            shown.then_some(Window { surface: Surface::new(pixels as *mut u32, width, height), events, link })
         }
 
         /// Сообщить, что содержимое окна изменилось и его пора показать.
         pub fn show(&self) -> bool {
-            send(self.screen, DAMAGE | self.number << 32)
+            send(self.link, DAMAGE)
         }
     }
 }
