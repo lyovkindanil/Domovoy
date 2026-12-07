@@ -7,18 +7,21 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod arch;
 mod console;
 mod font;
 mod gdt;
+mod heap;
 mod interrupts;
+mod loader;
 mod log;
 mod memory;
 mod paging;
 mod serial;
 mod state;
 mod uefi;
-mod user;
 
 use console::Console;
 use core::fmt::Write;
@@ -26,6 +29,9 @@ use log::Log;
 use memory::FrameAllocator;
 use serial::Serial;
 use state::kernel;
+
+#[global_allocator]
+static HEAP: heap::KernelHeap = heap::KernelHeap;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -119,23 +125,22 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
         .unwrap_or(0);
 
     if !healthy {
-        fail(log);
+        fail_early(log);
     }
 
-    // Дальше состояние ядра общее для загрузочного кода и обработчиков прерываний.
-    state::init(log, frames);
+    // Выделитель кадров и журнал становятся общими для всего ядра.
+    memory::install(frames);
+    log.pin_header();
+    state::init(log);
 
     // Запасной стек для двойной ошибки, собственные сегменты и таблица прерываний.
-    let Some(emergency_stack) = kernel().frames.allocate_contiguous(4) else { fail_global() };
+    let Some(emergency_stack) = memory::frames().allocate_contiguous(4) else { fail() };
     unsafe {
         gdt::init(emergency_stack + 4 * memory::FRAME_SIZE);
     }
 
     let physical_limit = boot_info.memory_map.physical_limit().max(framebuffer_end);
-    let Some((pml4, gibibytes)) = (unsafe { paging::build_kernel_space(&mut kernel().frames, physical_limit) })
-    else {
-        fail_global()
-    };
+    let Some((pml4, gibibytes)) = (unsafe { paging::build_kernel_space(physical_limit) }) else { fail() };
     kernel().adopt_address_space(pml4);
     let _ = writeln!(kernel().log, "[ok] paging: own page tables, {} GiB mapped for the kernel only", gibibytes);
 
@@ -144,20 +149,21 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
         core::arch::asm!("int3"); // проверяем, что исключения доходят до обработчика
     }
     if kernel().breakpoints != 1 {
-        fail_global();
+        fail();
     }
     let _ = writeln!(kernel().log, "[ok] interrupts: own GDT and IDT, breakpoint handled, timer at {} Hz", interrupts::TIMER_HZ);
 
-    // Три задачи кольца 3. Права на каналы выданы только тем, кому они нужны.
-    let requests = 1u16 << user::ENDPOINT_REQUESTS;
-    let replies = 1u16 << user::ENDPOINT_REPLIES;
-    let spawned = kernel().spawn_user("ping", user::ping(), requests, replies).is_some()
-        && kernel().spawn_user("pong", user::pong(), replies, requests).is_some()
-        && kernel().spawn_user("rogue", user::rogue(), 0, 0).is_some();
-    if !spawned {
-        fail_global();
+    if !heap_self_test() {
+        fail();
     }
-    let _ = writeln!(kernel().log, "[ok] tasks: ping, pong and rogue started in ring 3, each in its own address space");
+
+    // Ядро запускает единственную программу — init — и отдаёт ей ИИ-шину.
+    // Всё остальное init запускает сам и сам раздаёт права.
+    let rights = alloc::vec![Some(state::Right::AI_BUS)];
+    if kernel().spawn(state::PROGRAM_INIT, rights, true).is_none() {
+        fail();
+    }
+    let _ = writeln!(kernel().log, "[ok] loader: init loaded from its ELF image and started in ring 3");
 
     // Загрузочный поток становится задачей простоя: спит, пока не придёт прерывание.
     arch::enable_interrupts();
@@ -172,32 +178,88 @@ fn kernel_main(boot_info: uefi::BootInfo) -> ! {
     }
 }
 
+/// Проверить кучу: память выделяется, освобождается и используется повторно.
+fn heap_self_test() -> bool {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
+    let frames_before = memory::frames().allocated_frames();
+    let first = Box::new(0xD0D0u64);
+    let first_address = &*first as *const u64 as usize;
+    drop(first);
+    let second = Box::new(0xBEEFu64);
+    let reused = &*second as *const u64 as usize == first_address && *second == 0xBEEF;
+
+    let mut numbers = Vec::new();
+    for value in 0..10_000u64 {
+        numbers.push(value);
+    }
+    let sum_ok = numbers.iter().sum::<u64>() == 49_995_000;
+    let peak = memory::frames().allocated_frames();
+    drop(numbers);
+    let returned = memory::frames().allocated_frames() < peak;
+
+    let healthy = reused && sum_ok && returned;
+    let _ = writeln!(
+        kernel().log,
+        "[{}] heap: blocks reused, {} frames used at peak, {} given back",
+        if healthy { "ok" } else { "!!" },
+        peak - frames_before,
+        peak - memory::frames().allocated_frames()
+    );
+    healthy
+}
+
 /// Подвести итог самопроверки.
 fn report() {
     let kernel = kernel();
     let checks = [
-        (kernel.messages_delivered == 6 && kernel.clean_exits == 1 && kernel.failed_exits == 0, "ipc"),
-        (kernel.sends_denied == 1, "rights"),
-        (kernel.tasks_killed == 1, "isolation"),
-        (kernel.preemptions > 0, "scheduler"),
+        kernel.messages_delivered == 7 && kernel.clean_exits == 3 && kernel.failed_exits == 0,
+        kernel.rights_denied == 2,
+        kernel.endpoints_closed == 3 && kernel.revoked_uses > 0,
+        kernel.tasks_killed == 1,
+        kernel.preemptions > 0,
+        kernel.hints_accepted == 4 && kernel.hints_rejected == 1 && kernel.events_dropped > 0,
     ];
     let mark = |passed: bool| if passed { "ok" } else { "!!" };
     let log = &mut kernel.log;
-    let _ = writeln!(log, "[{}] ipc: {} messages delivered between tasks", mark(checks[0].0), kernel.messages_delivered);
-    let _ = writeln!(log, "[{}] rights: {} send without a right denied", mark(checks[1].0), kernel.sends_denied);
-    let _ = writeln!(log, "[{}] isolation: {} faulting task killed, kernel unaffected", mark(checks[2].0), kernel.tasks_killed);
+    let _ = writeln!(
+        log,
+        "[{}] ipc: {} messages delivered, {} tasks exited cleanly",
+        mark(checks[0]),
+        kernel.messages_delivered,
+        kernel.clean_exits
+    );
+    let _ = writeln!(log, "[{}] rights: {} uses without a right denied", mark(checks[1]), kernel.rights_denied);
+    let _ = writeln!(
+        log,
+        "[{}] revocation: {} endpoints closed, {} waiting or later uses refused",
+        mark(checks[2]),
+        kernel.endpoints_closed,
+        kernel.revoked_uses
+    );
+    let _ = writeln!(log, "[{}] isolation: {} faulting task killed, kernel unaffected", mark(checks[3]), kernel.tasks_killed);
     let _ = writeln!(
         log,
         "[{}] scheduler: {} timer ticks, {} forced task switches",
-        mark(checks[3].0),
+        mark(checks[4]),
         kernel.ticks,
         kernel.preemptions
+    );
+    let _ = writeln!(
+        log,
+        "[{}] ai bus: {} hints accepted, {} rejected, advisor went silent, {} of {} events dropped",
+        mark(checks[5]),
+        kernel.hints_accepted,
+        kernel.hints_rejected,
+        kernel.events_dropped,
+        kernel.events_published
     );
     if kernel.unexpected_interrupts > 0 {
         let _ = writeln!(log, "[--] {} unexpected interrupts ignored", kernel.unexpected_interrupts);
     }
 
-    let healthy = checks.iter().all(|check| check.0);
+    let healthy = checks.iter().all(|&passed| passed);
     log.skip(24);
     if healthy {
         log.style(2, console::OK);
@@ -213,7 +275,7 @@ fn report() {
 }
 
 /// Остановить загрузку до появления общего состояния ядра.
-fn fail(mut log: Log) -> ! {
+fn fail_early(mut log: Log) -> ! {
     log.style(2, console::ACCENT);
     let _ = writeln!(log, "domovoy: boot failed");
     #[cfg(feature = "qemu-exit")]
@@ -222,7 +284,7 @@ fn fail(mut log: Log) -> ! {
 }
 
 /// Остановить загрузку, когда журнал уже принадлежит состоянию ядра.
-fn fail_global() -> ! {
+fn fail() -> ! {
     arch::disable_interrupts();
     let log = &mut kernel().log;
     log.style(2, console::ACCENT);

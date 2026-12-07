@@ -76,3 +76,20 @@ pub fn read_cr3() -> u64 {
 pub unsafe fn write_cr3(pml4: u64) {
     asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags));
 }
+
+/// Записать модельно-зависимый регистр процессора.
+///
+/// # Safety
+/// Значение должно быть допустимым для этого регистра.
+#[inline]
+pub unsafe fn write_msr(register: u32, value: u64) {
+    asm!("wrmsr", in("ecx") register, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags));
+}
+
+/// Прочитать модельно-зависимый регистр процессора.
+#[inline]
+pub fn read_msr(register: u32) -> u64 {
+    let (low, high): (u32, u32);
+    unsafe { asm!("rdmsr", in("ecx") register, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags)) };
+    (high as u64) << 32 | low as u64
+}

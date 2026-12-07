@@ -1,0 +1,14 @@
+[package]
+name = "domovoy-user"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "Первые программы Domovoy OS и их общая библиотека"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true

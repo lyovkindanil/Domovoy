@@ -108,7 +108,16 @@ pub unsafe fn init(double_fault_stack_top: u64) {
     domovoy_load_gdt(&pointer);
 }
 
-/// Задать стек ядра для следующего прерывания из кольца 3.
+/// Стек ядра текущей задачи для входа через инструкцию `syscall`:
+/// процессор в этом случае стек не переключает, это делает заглушка.
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+static mut domovoy_kernel_rsp: u64 = 0;
+
+/// Задать стек ядра для следующего входа из кольца 3: и для прерываний, и для `syscall`.
 pub fn set_kernel_stack(top: u64) {
-    unsafe { (*(&raw mut TSS)).rsp0 = top };
+    unsafe {
+        (*(&raw mut TSS)).rsp0 = top;
+        *(&raw mut domovoy_kernel_rsp) = top;
+    }
 }

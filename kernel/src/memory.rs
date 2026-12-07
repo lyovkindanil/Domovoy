@@ -112,15 +112,35 @@ pub struct FrameAllocator {
     region: usize,
     next: u64,
     allocated: u64,
+    /// Список возвращённых кадров: в начале каждого лежит адрес следующего.
+    free_head: u64,
+}
+
+static mut FRAMES: Option<FrameAllocator> = None;
+
+/// Сделать выделитель общим для всего ядра. Вызывается один раз при загрузке.
+pub fn install(allocator: FrameAllocator) {
+    unsafe { *(&raw mut FRAMES) = Some(allocator) };
+}
+
+/// Общий выделитель кадров. Используется только с запрещёнными прерываниями.
+pub fn frames() -> &'static mut FrameAllocator {
+    unsafe { (*(&raw mut FRAMES)).as_mut().expect("frame allocator is not installed") }
 }
 
 impl FrameAllocator {
     pub fn new(map: MemoryMap) -> Self {
-        FrameAllocator { map, region: 0, next: 0, allocated: 0 }
+        FrameAllocator { map, region: 0, next: 0, allocated: 0, free_head: 0 }
     }
 
     /// Выдать физический адрес свободного кадра размером 4 КиБ.
     pub fn allocate(&mut self) -> Option<u64> {
+        if self.free_head != 0 {
+            let frame = self.free_head;
+            self.free_head = unsafe { (frame as *const u64).read() };
+            self.allocated += 1;
+            return Some(frame);
+        }
         while self.region < self.map.len() {
             if let Some((start, end)) = self.map.usable_region(self.region) {
                 let candidate = self.next.max(start);
@@ -151,6 +171,20 @@ impl FrameAllocator {
             self.next = 0;
         }
         None
+    }
+
+    /// Вернуть кадр, полученный от этого выделителя.
+    pub fn free(&mut self, frame: u64) {
+        unsafe { (frame as *mut u64).write(self.free_head) };
+        self.free_head = frame;
+        self.allocated -= 1;
+    }
+
+    /// Выдать кадр, заполненный нулями.
+    pub fn allocate_zeroed(&mut self) -> Option<u64> {
+        let frame = self.allocate()?;
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, FRAME_SIZE as usize) };
+        Some(frame)
     }
 
     pub fn allocated_frames(&self) -> u64 {

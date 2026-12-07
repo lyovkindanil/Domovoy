@@ -19,8 +19,12 @@ echo "-------------------"
 # Ядро пишет 0x10 в порт завершения, QEMU превращает это в код (0x10 << 1) | 1 = 33.
 # Кроме итоговой строки проверяем ключевые события самопроверки.
 expected=(
-    "\[ping\] got reply 6"
-    "rogue\] send without a right returned -1"
+    "loader: init loaded from its ELF image"
+    "\[ping\] request 3, reply 6"
+    "\[pong\] endpoint closed after 3 requests"
+    "\[rogue\] send without a right: denied"
+    "\[advisor\] oversized hint was rejected"
+    "task 'init' exited with code 0"
     "task 'rogue' killed: page fault at 0x100000"
     "task 'ping' exited with code 0"
     "domovoy: boot ok"

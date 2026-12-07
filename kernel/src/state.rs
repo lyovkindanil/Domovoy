@@ -1,4 +1,5 @@
-//! Состояние ядра: задачи, планировщик, обмен сообщениями и системные вызовы.
+//! Состояние ядра: задачи, планировщик, права, обмен сообщениями,
+//! ИИ-шина и системные вызовы.
 //!
 //! Ядро работает на одном процессоре и никогда не прерывается само
 //! (прерывания запрещены, пока выполняется код ядра), поэтому всё состояние
@@ -8,41 +9,104 @@ use crate::arch;
 use crate::console;
 use crate::gdt;
 use crate::interrupts::TrapFrame;
+use crate::loader;
 use crate::log::Log;
-use crate::memory::{FrameAllocator, FRAME_SIZE};
+use crate::memory::{frames, FRAME_SIZE};
 use crate::paging::{self, USER_BASE};
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::fmt::Write;
 use core::mem::size_of;
 
-pub const MAX_TASKS: usize = 8;
-pub const MAX_ENDPOINTS: usize = 16;
-
-/// Адрес кода приложения и вершина его стека в его адресном пространстве.
-const USER_CODE_ADDRESS: u64 = USER_BASE;
-const USER_STACK_ADDRESS: u64 = USER_BASE + 0x10_0000;
+/// Стек приложения: четыре страницы на 1 ГиБ выше начала его области.
+const USER_STACK_ADDRESS: u64 = USER_BASE + (1 << 30);
+const USER_STACK_PAGES: u64 = 4;
 const KERNEL_STACK_FRAMES: u64 = 4;
+
+const MAX_TASKS: usize = 64;
+const MAX_RIGHTS: usize = 32;
+const MAX_ENDPOINTS: usize = 256;
+const MAX_LOG_LENGTH: u64 = 160;
 
 const SYSCALL_LOG: u64 = 0;
 const SYSCALL_SEND: u64 = 1;
 const SYSCALL_RECEIVE: u64 = 2;
 const SYSCALL_EXIT: u64 = 3;
+const SYSCALL_ENDPOINT_CREATE: u64 = 4;
+const SYSCALL_DERIVE: u64 = 5;
+const SYSCALL_CLOSE: u64 = 6;
+const SYSCALL_SPAWN: u64 = 7;
+const SYSCALL_EVENTS: u64 = 8;
+const SYSCALL_HINT: u64 = 9;
 
-/// Значение «ошибка» в RAX: -1.
+/// Значение «ошибка» в RAX: -1. Оно же — «нет права» в аргументах.
 const DENIED: u64 = u64::MAX;
+
+pub const RIGHT_SEND: u8 = 1;
+pub const RIGHT_RECEIVE: u8 = 2;
+pub const RIGHT_MANAGE: u8 = 4;
+
+const EVENT_TASK_STARTED: u64 = 1;
+const EVENT_TASK_EXITED: u64 = 2;
+const EVENT_TASK_KILLED: u64 = 3;
+const EVENT_ACCESS_DENIED: u64 = 4;
+const EVENT_ENDPOINT_CLOSED: u64 = 5;
+
+/// Сколько событий ядро хранит для службы ИИ. Если она не успевает их
+/// читать, новые события отбрасываются: ядро никогда её не ждёт.
+const EVENT_QUEUE_LENGTH: usize = 4;
+/// Самый долгий приоритет, который ядро согласно выдать по подсказке, в тиках.
+const MAX_BOOST_TICKS: u64 = 100;
+
+/// Программы, встроенные в образ ядра, пока нет диска и файловой системы.
+/// Порядок совпадает с номерами в `user/src/lib.rs`.
+macro_rules! program {
+    ($name:literal) => {
+        ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
+    };
+}
+static PROGRAMS: [(&str, &[u8]); 5] =
+    [program!("init"), program!("advisor"), program!("ping"), program!("pong"), program!("rogue")];
+pub const PROGRAM_INIT: usize = 0;
+
+/// На что указывает право.
+#[derive(Clone, Copy, PartialEq)]
+enum Object {
+    /// Канал. Поколение отличает канал от другого, созданного позже на том же месте.
+    Endpoint { index: usize, generation: u32 },
+    /// ИИ-шина: события ядра и подсказки ему.
+    AiBus,
+}
+
+/// Право: объект и разрешённые действия с ним.
+#[derive(Clone, Copy)]
+pub struct Right {
+    object: Object,
+    allowed: u8,
+}
+
+impl Right {
+    pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE };
+}
+
+struct Endpoint {
+    alive: bool,
+    generation: u32,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum TaskState {
-    Empty,
     Ready,
     Running,
     /// Ждёт, пока кто-нибудь примет сообщение из канала.
     Sending(usize),
     /// Ждёт сообщения из канала.
     Receiving(usize),
+    /// Ждёт события из ИИ-шины.
+    AwaitingEvent,
     Dead,
 }
 
-#[derive(Clone, Copy)]
 struct Task {
     state: TaskState,
     name: &'static str,
@@ -51,40 +115,48 @@ struct Task {
     kernel_stack_top: u64,
     /// Корневая таблица страниц адресного пространства задачи.
     address_space: u64,
-    /// Права: в какие каналы задача может писать и из каких читать (по биту на канал).
-    send_rights: u16,
-    receive_rights: u16,
+    /// Таблица прав задачи; номер права — индекс в ней.
+    rights: Vec<Option<Right>>,
+    /// Может ли задача запускать программы. Пока это умеет только init.
+    may_spawn: bool,
     /// Сообщение, которое задача отправляет, пока ждёт получателя.
     outgoing: u64,
+    /// До какого тика задача идёт вне очереди (по подсказке ИИ).
+    boosted_until: u64,
 }
 
-const EMPTY_TASK: Task = Task {
-    state: TaskState::Empty,
-    name: "",
-    frame: core::ptr::null_mut(),
-    kernel_stack_top: 0,
-    address_space: 0,
-    send_rights: 0,
-    receive_rights: 0,
-    outgoing: 0,
-};
+/// Почему обращение по номеру права отклонено.
+enum Refusal {
+    /// Права нет или в нём нет нужного разрешения.
+    NoRight,
+    /// Право было, но канал закрыт: право отозвано.
+    Revoked,
+}
 
 /// Номер задачи простоя: это сам загрузочный поток ядра.
 const IDLE: usize = 0;
 
 pub struct Kernel {
     pub log: Log,
-    pub frames: FrameAllocator,
     pub kernel_address_space: u64,
-    tasks: [Task; MAX_TASKS],
+    tasks: Vec<Task>,
+    endpoints: Vec<Endpoint>,
+    events: VecDeque<u64>,
     current: usize,
     pub ticks: u64,
     pub preemptions: u64,
     pub messages_delivered: u64,
-    pub sends_denied: u64,
+    pub rights_denied: u64,
+    pub revoked_uses: u64,
+    pub endpoints_closed: u64,
     pub tasks_killed: u64,
     pub clean_exits: u64,
     pub failed_exits: u64,
+    pub events_published: u64,
+    pub events_dropped: u64,
+    pub hints_accepted: u64,
+    pub hints_rejected: u64,
+    pub boosted_picks: u64,
     pub breakpoints: u64,
     pub unexpected_interrupts: u64,
     /// Все задачи завершились или ждут: самопроверку можно подводить.
@@ -94,22 +166,41 @@ pub struct Kernel {
 static mut KERNEL: Option<Kernel> = None;
 
 /// Создать состояние ядра. Вызывается один раз при загрузке.
-pub fn init(log: Log, frames: FrameAllocator) {
-    let mut tasks = [EMPTY_TASK; MAX_TASKS];
-    tasks[IDLE] = Task { state: TaskState::Running, name: "idle", address_space: arch::read_cr3(), ..EMPTY_TASK };
+pub fn init(log: Log) {
+    let idle = Task {
+        state: TaskState::Running,
+        name: "idle",
+        frame: core::ptr::null_mut(),
+        kernel_stack_top: 0,
+        address_space: arch::read_cr3(),
+        rights: Vec::new(),
+        may_spawn: false,
+        outgoing: 0,
+        boosted_until: 0,
+    };
+    let mut tasks = Vec::new();
+    tasks.push(idle);
     let kernel = Kernel {
         log,
-        frames,
         kernel_address_space: arch::read_cr3(),
         tasks,
+        endpoints: Vec::new(),
+        events: VecDeque::new(),
         current: IDLE,
         ticks: 0,
         preemptions: 0,
         messages_delivered: 0,
-        sends_denied: 0,
+        rights_denied: 0,
+        revoked_uses: 0,
+        endpoints_closed: 0,
         tasks_killed: 0,
         clean_exits: 0,
         failed_exits: 0,
+        events_published: 0,
+        events_dropped: 0,
+        hints_accepted: 0,
+        hints_rejected: 0,
+        boosted_picks: 0,
         breakpoints: 0,
         unexpected_interrupts: 0,
         settled: false,
@@ -139,32 +230,22 @@ impl Kernel {
         unsafe { arch::write_cr3(pml4) };
     }
 
-    /// Создать задачу кольца 3 в отдельном адресном пространстве.
-    pub fn spawn_user(
-        &mut self,
-        name: &'static str,
-        program: &[u8],
-        send_rights: u16,
-        receive_rights: u16,
-    ) -> Option<usize> {
-        if program.len() > FRAME_SIZE as usize {
+    /// Загрузить программу из встроенного образа и создать для неё задачу
+    /// кольца 3 в отдельном адресном пространстве.
+    pub fn spawn(&mut self, program: usize, rights: Vec<Option<Right>>, may_spawn: bool) -> Option<usize> {
+        let &(name, image) = PROGRAMS.get(program)?;
+        if self.tasks.len() >= MAX_TASKS {
             return None;
         }
-        let slot = (1..MAX_TASKS).find(|&index| self.tasks[index].state == TaskState::Empty)?;
-        unsafe {
-            let address_space = paging::new_user_space(&mut self.frames, self.kernel_address_space)?;
-
-            let code = self.frames.allocate()?;
-            core::ptr::write_bytes(code as *mut u8, 0, FRAME_SIZE as usize);
-            core::ptr::copy_nonoverlapping(program.as_ptr(), code as *mut u8, program.len());
-            paging::map_user_page(&mut self.frames, address_space, USER_CODE_ADDRESS, code, false)?;
-
-            let stack = self.frames.allocate()?;
-            core::ptr::write_bytes(stack as *mut u8, 0, FRAME_SIZE as usize);
-            paging::map_user_page(&mut self.frames, address_space, USER_STACK_ADDRESS, stack, true)?;
+        let (frame, kernel_stack_top, address_space) = unsafe {
+            let address_space = paging::new_user_space(self.kernel_address_space)?;
+            let entry = loader::load(address_space, image)?;
+            for page in 0..USER_STACK_PAGES {
+                paging::ensure_user_page(address_space, USER_STACK_ADDRESS + page * FRAME_SIZE, true)?;
+            }
 
             // У каждой задачи свой стек ядра: на нём лежит её кадр прерывания.
-            let kernel_stack = self.frames.allocate_contiguous(KERNEL_STACK_FRAMES)?;
+            let kernel_stack = frames().allocate_contiguous(KERNEL_STACK_FRAMES)?;
             let kernel_stack_top = kernel_stack + KERNEL_STACK_FRAMES * FRAME_SIZE;
 
             // Готовим кадр так, будто задачу прервали перед её первой командой.
@@ -173,41 +254,50 @@ impl Kernel {
             let trap = &mut *frame;
             trap.fx[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // режим FPU по умолчанию
             trap.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // режим SSE по умолчанию
-            trap.rip = USER_CODE_ADDRESS;
+            trap.rip = entry;
             trap.cs = gdt::USER_CODE as u64;
             trap.rflags = 0x202; // прерывания разрешены
-            trap.rsp = USER_STACK_ADDRESS + FRAME_SIZE;
+            // Как после команды call: стек выровнен на 16 байт минус адрес возврата.
+            trap.rsp = USER_STACK_ADDRESS + USER_STACK_PAGES * FRAME_SIZE - 8;
             trap.ss = gdt::USER_DATA as u64;
-
-            self.tasks[slot] = Task {
-                state: TaskState::Ready,
-                name,
-                frame,
-                kernel_stack_top,
-                address_space,
-                send_rights,
-                receive_rights,
-                outgoing: 0,
-            };
-        }
-        Some(slot)
+            (frame, kernel_stack_top, address_space)
+        };
+        self.tasks.push(Task {
+            state: TaskState::Ready,
+            name,
+            frame,
+            kernel_stack_top,
+            address_space,
+            rights,
+            may_spawn,
+            outgoing: 0,
+            boosted_until: 0,
+        });
+        let id = self.tasks.len() - 1;
+        self.publish(EVENT_TASK_STARTED, id);
+        Some(id)
     }
 
-    /// Выбрать следующую задачу по кругу и переключиться на неё.
+    /// Выбрать следующую задачу и переключиться на неё. Задачи с действующей
+    /// подсказкой о приоритете идут первыми, остальные — по кругу.
     fn schedule(&mut self) {
-        let mut next = IDLE;
-        for offset in 1..=MAX_TASKS {
-            let index = (self.current + offset) % MAX_TASKS;
-            if index != IDLE && self.tasks[index].state == TaskState::Ready {
-                next = index;
-                break;
-            }
-        }
+        let count = self.tasks.len();
+        let ready = |kernel: &Kernel, boosted: bool| {
+            (1..=count).map(|offset| (kernel.current + offset) % count).find(|&index| {
+                let task = &kernel.tasks[index];
+                index != IDLE && task.state == TaskState::Ready && (!boosted || task.boosted_until > kernel.ticks)
+            })
+        };
+        let favoured = ready(self, true);
+        let next = favoured.or_else(|| ready(self, false)).unwrap_or(IDLE);
         if self.tasks[self.current].state == TaskState::Running {
             if next == IDLE || next == self.current {
                 return; // больше некому работать, текущая задача продолжает
             }
             self.tasks[self.current].state = TaskState::Ready;
+        }
+        if favoured.is_some() {
+            self.boosted_picks += 1;
         }
         self.current = next;
         let task = &mut self.tasks[next];
@@ -216,7 +306,9 @@ impl Kernel {
         if arch::read_cr3() != task.address_space {
             unsafe { arch::write_cr3(task.address_space) };
         }
-        self.check_settled();
+        if next == IDLE {
+            self.settled = !self.tasks.iter().skip(1).any(|task| task.state == TaskState::Ready);
+        }
     }
 
     pub fn on_timer_tick(&mut self) {
@@ -234,7 +326,77 @@ impl Kernel {
         let _ = writeln!(self.log, "[kernel] task '{}' killed: {} at {:#x}", name, reason, address);
         self.tasks[self.current].state = TaskState::Dead;
         self.tasks_killed += 1;
+        self.publish(EVENT_TASK_KILLED, self.current);
         self.schedule();
+    }
+
+    /// Опубликовать событие в ИИ-шину. Никогда не блокирует ядро: если
+    /// служба ИИ не читает события, лишние просто отбрасываются.
+    fn publish(&mut self, kind: u64, task: usize) {
+        let word = kind << 32 | task as u64;
+        self.events_published += 1;
+        if let Some(listener) = self.tasks.iter_mut().find(|task| task.state == TaskState::AwaitingEvent) {
+            let waiting = unsafe { &mut *listener.frame };
+            waiting.rax = 0;
+            waiting.rdx = word;
+            listener.state = TaskState::Ready;
+        } else if self.events.len() < EVENT_QUEUE_LENGTH {
+            self.events.push_back(word);
+        } else {
+            self.events_dropped += 1;
+        }
+    }
+
+    /// Найти право текущей задачи по номеру и проверить разрешение.
+    fn right(&mut self, number: u64, needed: u8) -> Result<Object, Refusal> {
+        let right = self.tasks[self.current].rights.get(number as usize).copied().flatten();
+        let refusal = match right {
+            Some(right) if right.allowed & needed == needed => match right.object {
+                Object::Endpoint { index, generation } => {
+                    let endpoint = &self.endpoints[index];
+                    if endpoint.alive && endpoint.generation == generation {
+                        return Ok(right.object);
+                    }
+                    Refusal::Revoked
+                }
+                Object::AiBus => return Ok(right.object),
+            },
+            _ => Refusal::NoRight,
+        };
+        match refusal {
+            Refusal::NoRight => {
+                self.rights_denied += 1;
+                self.publish(EVENT_ACCESS_DENIED, self.current);
+            }
+            Refusal::Revoked => self.revoked_uses += 1,
+        }
+        Err(refusal)
+    }
+
+    /// То же, но только для каналов: возвращает номер канала.
+    fn endpoint(&mut self, number: u64, needed: u8) -> Option<usize> {
+        match self.right(number, needed) {
+            Ok(Object::Endpoint { index, .. }) => Some(index),
+            Ok(Object::AiBus) => {
+                self.rights_denied += 1;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Положить право в таблицу текущей задачи; возвращает его номер.
+    fn add_right(&mut self, right: Right) -> Option<u64> {
+        let rights = &mut self.tasks[self.current].rights;
+        if let Some(free) = rights.iter().position(|slot| slot.is_none()) {
+            rights[free] = Some(right);
+            return Some(free as u64);
+        }
+        if rights.len() >= MAX_RIGHTS {
+            return None;
+        }
+        rights.push(Some(right));
+        Some(rights.len() as u64 - 1)
     }
 
     pub fn on_syscall(&mut self, trap: &mut TrapFrame) {
@@ -242,29 +404,23 @@ impl Kernel {
             SYSCALL_LOG => self.syscall_log(trap),
             SYSCALL_SEND => self.syscall_send(trap),
             SYSCALL_RECEIVE => self.syscall_receive(trap),
-            SYSCALL_EXIT => {
-                if trap.rdi == 0 {
-                    self.clean_exits += 1;
-                } else {
-                    self.failed_exits += 1;
-                }
-                let name = self.tasks[self.current].name;
-                let _ = writeln!(self.log, "[kernel] task '{}' exited with code {}", name, trap.rdi);
-                self.tasks[self.current].state = TaskState::Dead;
-                self.schedule();
-            }
+            SYSCALL_EXIT => self.syscall_exit(trap),
+            SYSCALL_ENDPOINT_CREATE => self.syscall_endpoint_create(trap),
+            SYSCALL_DERIVE => self.syscall_derive(trap),
+            SYSCALL_CLOSE => self.syscall_close(trap),
+            SYSCALL_SPAWN => self.syscall_spawn(trap),
+            SYSCALL_EVENTS => self.syscall_events(trap),
+            SYSCALL_HINT => self.syscall_hint(trap),
             _ => trap.rax = DENIED,
         }
     }
 
     fn syscall_log(&mut self, trap: &mut TrapFrame) {
         let (address, length) = (trap.rdi, trap.rsi);
-        // Строка должна целиком лежать в странице кода приложения:
-        // ядро не читает по адресам, которые приложению не принадлежат.
-        let valid = length <= 96
-            && address >= USER_CODE_ADDRESS
-            && address + length <= USER_CODE_ADDRESS + FRAME_SIZE;
-        if !valid {
+        // Ядро читает по указателю приложения, только убедившись, что весь
+        // диапазон действительно принадлежит этому приложению.
+        let space = self.tasks[self.current].address_space;
+        if length > MAX_LOG_LENGTH || !unsafe { paging::user_range_mapped(space, address, length) } {
             trap.rax = DENIED;
             return;
         }
@@ -272,25 +428,23 @@ impl Kernel {
         let text = core::str::from_utf8(bytes).unwrap_or("?");
         let name = self.tasks[self.current].name;
         self.log.style(2, console::MUTED);
-        let _ = writeln!(self.log, "  [{}] {} {}", name, text, trap.rdx as i64);
+        let _ = writeln!(self.log, "  [{}] {}", name, text);
         self.log.style(2, console::TEXT);
         trap.rax = 0;
     }
 
     fn syscall_send(&mut self, trap: &mut TrapFrame) {
-        let endpoint = trap.rdi as usize;
-        if endpoint >= MAX_ENDPOINTS || self.tasks[self.current].send_rights & (1 << endpoint) == 0 {
-            self.sends_denied += 1;
+        let Some(endpoint) = self.endpoint(trap.rdi, RIGHT_SEND) else {
             trap.rax = DENIED;
             return;
-        }
-        let receiver = (1..MAX_TASKS).find(|&index| self.tasks[index].state == TaskState::Receiving(endpoint));
+        };
+        let receiver = self.tasks.iter().position(|task| task.state == TaskState::Receiving(endpoint));
         match receiver {
             Some(index) => {
                 // Получатель уже ждёт: кладём сообщение прямо в его сохранённые регистры.
                 let waiting = unsafe { &mut *self.tasks[index].frame };
                 waiting.rax = 0;
-                waiting.rsi = trap.rsi;
+                waiting.rdx = trap.rsi;
                 self.tasks[index].state = TaskState::Ready;
                 self.messages_delivered += 1;
                 trap.rax = 0;
@@ -304,16 +458,15 @@ impl Kernel {
     }
 
     fn syscall_receive(&mut self, trap: &mut TrapFrame) {
-        let endpoint = trap.rdi as usize;
-        if endpoint >= MAX_ENDPOINTS || self.tasks[self.current].receive_rights & (1 << endpoint) == 0 {
+        let Some(endpoint) = self.endpoint(trap.rdi, RIGHT_RECEIVE) else {
             trap.rax = DENIED;
             return;
-        }
-        let sender = (1..MAX_TASKS).find(|&index| self.tasks[index].state == TaskState::Sending(endpoint));
+        };
+        let sender = self.tasks.iter().position(|task| task.state == TaskState::Sending(endpoint));
         match sender {
             Some(index) => {
                 trap.rax = 0;
-                trap.rsi = self.tasks[index].outgoing;
+                trap.rdx = self.tasks[index].outgoing;
                 let waiting = unsafe { &mut *self.tasks[index].frame };
                 waiting.rax = 0;
                 self.tasks[index].state = TaskState::Ready;
@@ -326,15 +479,140 @@ impl Kernel {
         }
     }
 
-    /// Отметить момент, когда работать больше некому: все задачи завершились или ждут.
-    fn check_settled(&mut self) {
-        if self.current != IDLE {
+    fn syscall_exit(&mut self, trap: &mut TrapFrame) {
+        if trap.rdi == 0 {
+            self.clean_exits += 1;
+        } else {
+            self.failed_exits += 1;
+        }
+        let name = self.tasks[self.current].name;
+        let _ = writeln!(self.log, "[kernel] task '{}' exited with code {}", name, trap.rdi);
+        self.tasks[self.current].state = TaskState::Dead;
+        self.publish(EVENT_TASK_EXITED, self.current);
+        self.schedule();
+    }
+
+    fn syscall_endpoint_create(&mut self, trap: &mut TrapFrame) {
+        let index = match self.endpoints.iter().position(|endpoint| !endpoint.alive) {
+            Some(index) => index,
+            None if self.endpoints.len() < MAX_ENDPOINTS => {
+                self.endpoints.push(Endpoint { alive: false, generation: 0 });
+                self.endpoints.len() - 1
+            }
+            None => {
+                trap.rax = DENIED;
+                return;
+            }
+        };
+        let object = Object::Endpoint { index, generation: self.endpoints[index].generation };
+        let right = Right { object, allowed: RIGHT_SEND | RIGHT_RECEIVE | RIGHT_MANAGE };
+        match self.add_right(right) {
+            Some(number) => {
+                self.endpoints[index].alive = true;
+                trap.rax = 0;
+                trap.rdx = number;
+            }
+            None => trap.rax = DENIED,
+        }
+    }
+
+    /// Новое право на тот же объект с подмножеством разрешений исходного.
+    fn syscall_derive(&mut self, trap: &mut TrapFrame) {
+        let allowed = trap.rsi as u8;
+        let derived = match self.right(trap.rdi, allowed) {
+            Ok(object) if trap.rsi < 8 && allowed != 0 => self.add_right(Right { object, allowed }),
+            _ => None,
+        };
+        match derived {
+            Some(number) => {
+                trap.rax = 0;
+                trap.rdx = number;
+            }
+            None => trap.rax = DENIED,
+        }
+    }
+
+    /// Закрыть канал. Все права на него перестают действовать, а задачи,
+    /// ждавшие на нём, получают отказ.
+    fn syscall_close(&mut self, trap: &mut TrapFrame) {
+        let Some(index) = self.endpoint(trap.rdi, RIGHT_MANAGE) else {
+            trap.rax = DENIED;
+            return;
+        };
+        self.endpoints[index].alive = false;
+        self.endpoints[index].generation += 1;
+        self.endpoints_closed += 1;
+        for task in self.tasks.iter_mut() {
+            if task.state == TaskState::Sending(index) || task.state == TaskState::Receiving(index) {
+                unsafe { (*task.frame).rax = DENIED };
+                task.state = TaskState::Ready;
+                self.revoked_uses += 1;
+            }
+        }
+        self.publish(EVENT_ENDPOINT_CLOSED, self.current);
+        trap.rax = 0;
+    }
+
+    fn syscall_spawn(&mut self, trap: &mut TrapFrame) {
+        if !self.tasks[self.current].may_spawn {
+            self.rights_denied += 1;
+            trap.rax = DENIED;
             return;
         }
-        let busy = (1..MAX_TASKS)
-            .any(|index| matches!(self.tasks[index].state, TaskState::Ready | TaskState::Running));
-        if !busy {
-            self.settled = true;
+        // Передаваемые права копируются в таблицу новой задачи под номерами 0, 1, 2.
+        let mut rights = Vec::new();
+        for number in [trap.rsi, trap.rdx, trap.r10] {
+            let right = self.tasks[self.current].rights.get(number as usize).copied().flatten();
+            if number != DENIED && right.is_none() {
+                trap.rax = DENIED;
+                return;
+            }
+            rights.push(right);
+        }
+        match self.spawn(trap.rdi as usize, rights, false) {
+            Some(id) if trap.rdi as usize != PROGRAM_INIT => {
+                trap.rax = 0;
+                trap.rdx = id as u64;
+            }
+            _ => trap.rax = DENIED,
+        }
+    }
+
+    fn syscall_events(&mut self, trap: &mut TrapFrame) {
+        if !matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::AiBus)) {
+            trap.rax = DENIED;
+            return;
+        }
+        match self.events.pop_front() {
+            Some(word) => {
+                trap.rax = 0;
+                trap.rdx = word;
+            }
+            None => {
+                self.tasks[self.current].state = TaskState::AwaitingEvent;
+                self.schedule();
+            }
+        }
+    }
+
+    /// Подсказка от службы ИИ: дать задаче приоритет на время. Ядро проверяет
+    /// её как любой другой запрос и отклоняет всё, что выходит за рамки.
+    fn syscall_hint(&mut self, trap: &mut TrapFrame) {
+        if !matches!(self.right(trap.rdi, RIGHT_SEND), Ok(Object::AiBus)) {
+            trap.rax = DENIED;
+            return;
+        }
+        let (target, ticks) = (trap.rsi as usize, trap.rdx);
+        let acceptable = target != IDLE
+            && ticks <= MAX_BOOST_TICKS
+            && self.tasks.get(target).is_some_and(|task| task.state != TaskState::Dead);
+        if acceptable {
+            self.tasks[target].boosted_until = self.ticks + ticks;
+            self.hints_accepted += 1;
+            trap.rax = 0;
+        } else {
+            self.hints_rejected += 1;
+            trap.rax = DENIED;
         }
     }
 }

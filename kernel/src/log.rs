@@ -25,6 +25,12 @@ impl Log {
         }
     }
 
+    pub fn pin_header(&mut self) {
+        if let Some(console) = self.console.as_mut() {
+            console.pin_header();
+        }
+    }
+
     pub fn skip(&mut self, pixels: usize) {
         if let Some(console) = self.console.as_mut() {
             console.skip(pixels);

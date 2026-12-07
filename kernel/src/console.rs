@@ -32,11 +32,12 @@ pub struct Console {
     margin: usize,
     scale: usize,
     color: Color,
+    scroll_top: usize,
 }
 
 impl Console {
     pub fn new(fb: FramebufferInfo) -> Self {
-        Console { fb, x: 48, y: 48, margin: 48, scale: 2, color: TEXT }
+        Console { fb, x: 48, y: 48, margin: 48, scale: 2, color: TEXT, scroll_top: 48 }
     }
 
     pub fn set_style(&mut self, scale: usize, color: Color) {
@@ -77,11 +78,39 @@ impl Console {
     fn newline(&mut self) {
         self.x = self.margin;
         self.y += self.line_height();
+        self.scroll_if_needed();
+    }
+
+    /// Если следующая строка не помещается, сдвинуть область журнала вверх.
+    /// Заголовок над журналом остаётся на месте.
+    fn scroll_if_needed(&mut self) {
+        let line = self.line_height();
+        let bottom = self.fb.height.saturating_sub(self.margin);
+        while self.y + line > bottom && self.y >= self.scroll_top + line {
+            for row in self.scroll_top..bottom - line {
+                // Строки не пересекаются: источник ниже приёмника на высоту строки.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.fb.base.add((row + line) * self.fb.stride),
+                        self.fb.base.add(row * self.fb.stride),
+                        self.fb.width,
+                    );
+                }
+            }
+            self.fill_rect(0, bottom - line, self.fb.width, line, BACKGROUND);
+            self.y -= line;
+        }
+    }
+
+    /// Закрепить всё, что выше курсора: прокручиваться будет только область ниже.
+    pub fn pin_header(&mut self) {
+        self.scroll_top = self.y;
     }
 
     /// Сдвинуть курсор вниз на заданное число пикселей.
     pub fn skip(&mut self, pixels: usize) {
         self.y += pixels;
+        self.scroll_if_needed();
     }
 
     fn put_char(&mut self, c: char) {
@@ -94,7 +123,7 @@ impl Console {
             self.newline();
         }
         if self.y + self.line_height() > self.fb.height {
-            return; // экран заполнен; прокрутка появится вместе с настоящей консолью
+            return;
         }
         let rows = glyph(c);
         for (row, bits) in rows.iter().enumerate() {

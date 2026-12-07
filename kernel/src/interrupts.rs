@@ -18,6 +18,7 @@ pub const VECTOR_BREAKPOINT: u64 = 3;
 pub const VECTOR_PAGE_FAULT: u64 = 14;
 pub const VECTOR_TIMER: u64 = 32;
 const VECTOR_SPURIOUS: u64 = 39;
+/// Не настоящий вектор: так заглушка `syscall` помечает свой кадр.
 pub const VECTOR_SYSCALL: u64 = 0x80;
 
 /// Частота системного таймера, тиков в секунду.
@@ -123,11 +124,51 @@ domovoy_isr_common:
     pop rax
     add rsp, 16
     iretq
+
+// Вход по инструкции `syscall`. Процессор не переключает стек и ничего на него
+// не кладёт: адрес возврата лежит в RCX, флаги в R11. Заглушка сама переходит
+// на стек ядра и собирает такой же кадр, как при прерывании, после чего
+// системный вызов идёт по общему пути.
+.global domovoy_syscall_entry
+.balign 16
+domovoy_syscall_entry:
+    mov [rip + domovoy_user_rsp], rsp
+    mov rsp, [rip + domovoy_kernel_rsp]
+    push 0x1b                               // SS приложения
+    push qword ptr [rip + domovoy_user_rsp] // RSP приложения
+    push r11                                // RFLAGS
+    push 0x23                               // CS приложения
+    push rcx                                // RIP
+    push 0                                  // код ошибки
+    push 0x80                               // «вектор» системного вызова
+    jmp domovoy_isr_common
 "#
 );
 
 extern "C" {
     static domovoy_isr_stubs: u8;
+    static domovoy_syscall_entry: u8;
+}
+
+/// Временное место для RSP приложения на входе в системный вызов.
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+static mut domovoy_user_rsp: u64 = 0;
+
+const MSR_EFER: u32 = 0xC000_0080;
+const MSR_STAR: u32 = 0xC000_0081;
+const MSR_LSTAR: u32 = 0xC000_0082;
+const MSR_SFMASK: u32 = 0xC000_0084;
+
+/// Включить инструкцию `syscall` и указать её точку входа.
+unsafe fn init_syscall() {
+    arch::write_msr(MSR_EFER, arch::read_msr(MSR_EFER) | 1);
+    // Селекторы ядра для входа; возвращаемся всегда через iretq, поэтому
+    // поле для sysret не используется.
+    arch::write_msr(MSR_STAR, (gdt::KERNEL_CODE as u64) << 32);
+    arch::write_msr(MSR_LSTAR, (&raw const domovoy_syscall_entry) as u64);
+    // На входе сбрасываем флаги прерываний, трассировки и направления.
+    arch::write_msr(MSR_SFMASK, 0x700);
 }
 
 #[repr(C)]
@@ -172,8 +213,9 @@ pub unsafe fn init() {
             selector: gdt::KERNEL_CODE,
             // Двойная ошибка обрабатывается на запасном стеке: обычный мог быть испорчен.
             ist: if vector == 8 { 1 } else { 0 },
-            // 0x8E — шлюз прерывания для кольца 0; 0xEE — его можно вызвать из кольца 3.
-            attributes: if vector == VECTOR_SYSCALL { 0xEE } else { 0x8E },
+            // Шлюз прерывания, доступный только кольцу 0: приложение не может
+            // вызвать обработчик командой `int`.
+            attributes: 0x8E,
             offset_middle: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
             reserved: 0,
@@ -183,6 +225,7 @@ pub unsafe fn init() {
     core::arch::asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
 
     init_timer();
+    init_syscall();
 }
 
 /// Настроить контроллер прерываний (PIC) и таймер (PIT) на `TIMER_HZ` тиков в секунду.
