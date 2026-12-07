@@ -43,7 +43,12 @@ pub fn main() -> u64 {
     else {
         return 1;
     };
-    if spawn(program::SCREEN, [SCREEN, screen_in, NONE]).is_none() {
+    // Окно программы — участок общей памяти: программа в нём рисует, служба
+    // экрана показывает его на экране.
+    let Some(about_window) = memory_create(screen::ABOUT_PAGES) else { return 1 };
+    if spawn(program::SCREEN, [SCREEN, screen_in, about_window]).is_none()
+        || spawn(program::ABOUT, [about_window, screen_out, NONE]).is_none()
+    {
         return 1;
     }
 
@@ -53,10 +58,11 @@ pub fn main() -> u64 {
     let pci_ports = device_ports(DEVICES, 0xCF8, 8);
     let keyboard_ports = device_ports(DEVICES, 0x60, 5);
     let keyboard_line = device_interrupt(DEVICES, 1);
+    let mouse_line = device_interrupt(DEVICES, 12);
     // Набранные символы драйвер клавиатуры отправляет в этот канал.
     let keys = endpoint_create();
-    let (Some(pci_ports), Some(keyboard_ports), Some(keyboard_line), Some(keys)) =
-        (pci_ports, keyboard_ports, keyboard_line, keys)
+    let (Some(pci_ports), Some(keyboard_ports), Some(keyboard_line), Some(mouse_line), Some(keys)) =
+        (pci_ports, keyboard_ports, keyboard_line, mouse_line, keys)
     else {
         return 1;
     };
@@ -66,9 +72,9 @@ pub fn main() -> u64 {
     // Служба pci сообщает о найденных устройствах по этому каналу.
     let Some(found) = endpoint_create() else { return 1 };
     let Some(report) = derive(found, rights::SEND) else { return 1 };
-    say!("starting drivers: pci and keyboard, each with its own ports only");
+    say!("starting drivers: pci, keyboard and mouse, each with its own ports only");
     if spawn(program::PCI, [pci_ports, report, NONE]).is_none()
-        || spawn(program::KEYBOARD, [keyboard_ports, keyboard_line, keys_out]).is_none()
+        || spawn_all(program::KEYBOARD, &[keyboard_ports, keyboard_line, keys_out, mouse_line, screen_out]).is_none()
     {
         return 1;
     }

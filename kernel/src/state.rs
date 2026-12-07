@@ -89,7 +89,7 @@ pub struct Screen {
 /// Общая память видна программе по адресу `SHARED_MEMORY_BASE + номер * шаг`.
 const SHARED_MEMORY_BASE: u64 = USER_BASE + (32 << 30);
 const SHARED_MEMORY_STEP: u64 = 1 << 24;
-const MAX_SHARED_PAGES: u64 = 64;
+const MAX_SHARED_PAGES: u64 = 2048;
 const MAX_SHARED_MEMORIES: usize = 256;
 
 /// Значение «ошибка» в RAX: -1. Оно же — «нет права» в аргументах.
@@ -118,7 +118,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 13] = [
+static PROGRAMS: [(&str, &[u8]); 14] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -132,6 +132,7 @@ static PROGRAMS: [(&str, &[u8]); 13] = [
     program!("shell"),
     program!("net"),
     program!("screen"),
+    program!("about"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 

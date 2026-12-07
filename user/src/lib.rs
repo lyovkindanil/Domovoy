@@ -13,6 +13,7 @@ use core::fmt::{self, Write};
 pub const NONE: u64 = u64::MAX;
 
 /// Что разрешает право на канал.
+pub mod draw;
 pub mod font;
 
 pub mod rights {
@@ -36,6 +37,7 @@ pub mod program {
     pub const SHELL: u64 = 10;
     pub const NET: u64 = 11;
     pub const SCREEN: u64 = 12;
+    pub const ABOUT: u64 = 13;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -241,6 +243,21 @@ pub mod note {
     pub const TIMER: u64 = 2;
     /// В журнале системы появились новые строки (для службы экрана).
     pub const LOG: u64 = 4;
+}
+
+/// Как программы разговаривают со службой экрана. Всё идёт словами в её канал:
+/// обычные слова — набранные символы, слова с признаком — остальное.
+pub mod screen {
+    /// Движение мыши: смещение по горизонтали в битах 0–15, по вертикали в
+    /// битах 16–31 (оба со знаком, вниз — плюс), кнопки в битах 32–34.
+    pub const POINTER: u64 = 1 << 40;
+    /// Программа перерисовала своё окно; номер окна в младших битах.
+    pub const DAMAGE: u64 = 1 << 41;
+    /// Размеры окна программы `about` в точках.
+    pub const ABOUT_WIDTH: usize = 360;
+    pub const ABOUT_HEIGHT: usize = 196;
+    pub const ABOUT_PAGES: u64 = ((ABOUT_WIDTH * ABOUT_HEIGHT * 4 + 4095) / 4096) as u64;
+    pub const ABOUT_WINDOW: u64 = 1;
 }
 
 /// Экран, отданный службе экрана.

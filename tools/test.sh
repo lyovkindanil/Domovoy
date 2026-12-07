@@ -63,6 +63,15 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[hello\] my rights" 40 || true
     type_line "ping 10.0.2.2"
     wait_for "\[shell\] 10.0.2.2 answered" 40 || true
+    # Мышь: щелчок по окну терминала делает его активным, кнопка на панели
+    # задач возвращает наверх окно About, затем его тащат за заголовок.
+    monitor "mouse_move -100 0" "mouse_move -100 0" "mouse_move -100 0" "mouse_button 1" "mouse_button 0"
+    wait_for "active window: Terminal" 20 || true
+    monitor "mouse_move 0 94" "mouse_move 0 94" "mouse_move 0 94" "mouse_move 0 94" "mouse_button 1" "mouse_button 0"
+    wait_for "active window: About" 20 || true
+    monitor "mouse_move 92 -110" "mouse_move 92 -110" "mouse_move 92 -110" "mouse_move 92 -110" \
+        "mouse_move 92 -110" "mouse_move 92 -110" "mouse_button 1" "mouse_move -60 60" "mouse_move -60 60" "mouse_button 0"
+    wait_for "window About placed" 20 || true
 fi
 monitor "quit" 2>/dev/null || true
 wait "$QEMU" 2>/dev/null || true
@@ -80,6 +89,11 @@ expected=(
     "\[advisor\] oversized hint was rejected"
     "task 'init' exited with code 0"
     "\[screen\] desktop ready"
+    "\[keyboard\] ready, waiting for keys and mouse"
+    "\[about\] window drawn"
+    "\[screen\] active window: Terminal"
+    "\[screen\] active window: About"
+    "\[screen\] window About placed at 7[0-9][0-9], 2[0-9][0-9]"
     "\[pci\] port outside the granted range: denied"
     "\[pci\] [0-9]* devices found"
     "\[shell\]   hello ([0-9]* bytes)"
