@@ -20,6 +20,10 @@ const WINDOWS: u64 = 6;
 /// Право на настройки системы: оболочка возвращает по нему сохранённые
 /// настройки и передаёт его только программе настроек.
 const SETTINGS: u64 = 7;
+/// Право спрашивать службу Domovoy AI и программа, которой оно выдаётся
+/// вместе с правом на окна.
+const AI: u64 = 8;
+const AI_PROGRAM: &str = "assistant";
 /// Файл с настройками и программа, которой разрешено их менять.
 const SETTINGS_FILE: &str = "settings.dat";
 const SETTINGS_PROGRAM: &str = "settings";
@@ -53,7 +57,11 @@ impl Shell {
     /// Право, с которым программа открывает окна: у программы настроек оно
     /// особое, у остальных — обычное.
     fn windows_for(name: &str) -> u64 {
-        if name == SETTINGS_PROGRAM { SETTINGS } else { WINDOWS }
+        match name {
+            SETTINGS_PROGRAM => SETTINGS,
+            AI_PROGRAM => two_rights(WINDOWS, AI),
+            _ => WINDOWS,
+        }
     }
 
     /// Вернуть настройки, сохранённые на диске в прошлый раз.

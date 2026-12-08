@@ -59,8 +59,12 @@ const BUTTON_RADIUS: i32 = 13;
 
 /// Программы в меню «Пуск»: название, откуда она, и её номер среди программ
 /// на диске (терминал запущен всегда, его окно просто поднимается наверх).
-const APPS: [(&str, &str, Option<u64>); 3] =
-    [("Terminal", "System", None), ("About", "On disk", Some(0)), ("Settings", "On disk", Some(1))];
+const APPS: [(&str, &str, Option<u64>); 4] = [
+    ("Terminal", "System", None),
+    ("About", "On disk", Some(0)),
+    ("Settings", "On disk", Some(1)),
+    ("Domovoy AI", "On disk", Some(2)),
+];
 const MENU_WIDTH: i32 = 520;
 const MENU_HEIGHT: i32 = 249;
 const MENU_CELL: i32 = 114;

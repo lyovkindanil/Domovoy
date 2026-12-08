@@ -41,6 +41,7 @@ pub mod program {
     pub const SCREEN: u64 = 12;
     pub const CLOCK: u64 = 13;
     pub const TERMINAL: u64 = 14;
+    pub const AI: u64 = 15;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -87,6 +88,7 @@ const SYS_RIGHT_CHECK: u64 = 31;
 const SYS_POWER_OFF: u64 = 32;
 const SYS_MEMORY_UNMAP: u64 = 33;
 const SYS_MEMORY_INFO: u64 = 34;
+const SYS_EVENTS_BIND: u64 = 35;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -267,6 +269,35 @@ pub fn next_event(bus: u64) -> Option<(u64, u64)> {
     value(syscall(SYS_EVENTS, bus, 0, 0, 0)).map(|word| (word >> 32, word & 0xFFFF_FFFF))
 }
 
+/// Забрать событие из ИИ-шины, если оно есть, не дожидаясь нового.
+pub fn poll_event(bus: u64) -> Option<(u64, u64)> {
+    value(syscall(SYS_EVENTS, bus, 1, 0, 0)).map(|word| (word >> 32, word & 0xFFFF_FFFF))
+}
+
+/// Попросить ядро сообщать о событиях ИИ-шины в канал: там появится
+/// уведомление `note::AI`.
+pub fn events_bind(bus: u64, endpoint: u64) -> bool {
+    syscall(SYS_EVENTS_BIND, bus, endpoint, 0, 0).0 == 0
+}
+
+/// Два права для `spawn_image`: программа получит их под номерами 0 и 1.
+pub fn two_rights(first: u64, second: u64) -> u64 {
+    first | (second + 1) << 32
+}
+
+/// Как программы спрашивают службу Domovoy AI, чем она занята. Вопрос
+/// отправляется без ожидания, с правом писать в канал для ответа.
+pub mod ai {
+    /// Вопрос: сколько событий служба увидела и что сделала.
+    pub const QUERY: u64 = 1;
+    /// Признак ответа. Вид числа в битах 48–49, само число в битах 0–39.
+    pub const REPLY: u64 = 1 << 50;
+    pub const COUNT: u64 = (1 << 40) - 1;
+    pub const EVENTS: u64 = 1;
+    pub const HINTS: u64 = 2;
+    pub const ALERTS: u64 = 3;
+}
+
 /// Подсказать ядру: дать задаче приоритет на указанное число тиков таймера.
 /// Ядро вправе отклонить подсказку.
 pub fn hint_boost(bus: u64, task: u64, ticks: u64) -> bool {
@@ -336,6 +367,8 @@ pub mod note {
     pub const TIMER: u64 = 2;
     /// В журнале системы появились новые строки (для службы экрана).
     pub const LOG: u64 = 4;
+    /// В ИИ-шине появились события (для службы ИИ).
+    pub const AI: u64 = 8;
 }
 
 /// Как программы разговаривают со службой экрана. Всё идёт словами в её
@@ -408,7 +441,7 @@ pub mod screen {
     /// (как в `setting::ZONE`) в битах 0–7, 12-часовой вид — бит 8.
     pub const SAVE: u64 = 1 << 33;
     /// Программы с диска, которые можно запустить из меню «Пуск».
-    pub const PROGRAMS: [&str; 2] = ["about", "settings"];
+    pub const PROGRAMS: [&str; 3] = ["about", "settings", "assistant"];
 
     /// Что служба экрана пишет в канал программы.
     pub mod event {

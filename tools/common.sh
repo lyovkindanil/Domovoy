@@ -37,7 +37,8 @@ make_disk() {
     (cd "$ROOT/tools/install" && cargo run --quiet --release -- \
         "$DISK" "hello=$ROOT/user/target/x86_64-unknown-none/release/hello" \
         "about=$ROOT/user/target/x86_64-unknown-none/release/about" \
-        "settings=$ROOT/user/target/x86_64-unknown-none/release/settings")
+        "settings=$ROOT/user/target/x86_64-unknown-none/release/settings" \
+        "assistant=$ROOT/user/target/x86_64-unknown-none/release/assistant")
 }
 
 # build_kernel [дополнительные аргументы cargo]

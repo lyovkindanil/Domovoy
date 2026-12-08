@@ -6,6 +6,8 @@ use domovoy_user::*;
 
 #[no_mangle]
 pub fn main() -> u64 {
+    // Канал службы Domovoy AI: по нему программы спрашивают, чем она занята.
+    let Some(ai_requests) = endpoint_create() else { return 1 };
     // Право 0 у init — ИИ-шина; он целиком передаёт её советнику.
     if spawn(program::ADVISOR, [0, NONE, NONE]).is_none() {
         return 1;
@@ -146,6 +148,7 @@ pub fn main() -> u64 {
                         derive(net_replies, rights::RECEIVE).unwrap_or(NONE),
                         windows,
                         derive_badged(screen_inbox, rights::SEND, screen::BADGE_SETTINGS).unwrap_or(NONE),
+                        derive(ai_requests, rights::SEND).unwrap_or(NONE),
                     ],
                 )
                 .is_some();
@@ -157,6 +160,12 @@ pub fn main() -> u64 {
 
     // Ждём, пока ping закончит, и отзываем все права на каналы разом.
     if receive(done).is_none() {
+        return 1;
+    }
+    // Служба Domovoy AI стартует последней: проверка выше уже показала, что
+    // без читателя шины (советник замолчал) система работает как обычно.
+    let ai_inbox = derive(ai_requests, rights::RECEIVE).unwrap_or(NONE);
+    if spawn(program::AI, [0, ai_inbox, NONE]).is_none() {
         return 1;
     }
     say!("ping is done, closing endpoints to revoke every right");

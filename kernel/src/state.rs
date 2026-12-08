@@ -66,6 +66,7 @@ const SYSCALL_RIGHT_CHECK: u64 = 31;
 const SYSCALL_POWER_OFF: u64 = 32;
 const SYSCALL_MEMORY_UNMAP: u64 = 33;
 const SYSCALL_MEMORY_INFO: u64 = 34;
+const SYSCALL_EVENTS_BIND: u64 = 35;
 /// Сколько сообщений, отправленных без ожидания, может лежать в канале.
 const POST_QUEUE_LENGTH: usize = 64;
 const SYSCALL_INTERRUPT_DONE: u64 = 21;
@@ -78,6 +79,8 @@ const NOTE: u64 = 0xFFFF_FFFF_0000_0000;
 const NOTE_INTERRUPT: u64 = 1;
 const NOTE_TIMER: u64 = 2;
 const NOTE_LOG: u64 = 4;
+/// В ИИ-шине появились события (для службы ИИ).
+const NOTE_AI: u64 = 8;
 const SYSCALL_SCREEN_TAKE: u64 = 24;
 const SYSCALL_LOG_BIND: u64 = 25;
 const SYSCALL_LOG_READ: u64 = 26;
@@ -128,7 +131,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 15] = [
+static PROGRAMS: [(&str, &[u8]); 16] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -144,6 +147,7 @@ static PROGRAMS: [(&str, &[u8]); 15] = [
     program!("screen"),
     program!("clock"),
     program!("terminal"),
+    program!("ai"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -311,6 +315,8 @@ pub struct Kernel {
     /// Канал, в который приходит уведомление о новых строках журнала, и
     /// отправлено ли уже уведомление о непрочитанных.
     log_endpoint: Option<(usize, u32)>,
+    /// Канал службы ИИ: туда ядро сообщает, что в шине есть события.
+    events_endpoint: Option<(usize, u32)>,
     log_announced: bool,
     pub port_accesses: u64,
     pub device_interrupts: u64,
@@ -372,6 +378,7 @@ pub fn init(log: Log) {
         screen: None,
         power_off: None,
         log_endpoint: None,
+        events_endpoint: None,
         log_announced: false,
         port_accesses: 0,
         device_interrupts: 0,
@@ -628,6 +635,28 @@ impl Kernel {
         } else {
             self.events_dropped += 1;
         }
+        // Служба ИИ узнаёт о событиях в своём канале, вместе с вопросами
+        // программ. Ядро только оставляет отметку и идёт дальше.
+        if let Some((endpoint, generation)) = self.events_endpoint {
+            if self.endpoints[endpoint].alive && self.endpoints[endpoint].generation == generation {
+                self.post_note(endpoint, NOTE_AI);
+            } else {
+                self.events_endpoint = None;
+            }
+        }
+    }
+
+    /// Служба ИИ просит сообщать о событиях шины в её канал.
+    fn syscall_events_bind(&mut self, trap: &mut TrapFrame) {
+        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::AiBus));
+        let endpoint = match self.right(trap.rsi, RIGHT_RECEIVE) {
+            Ok(Object::Endpoint { index, generation }) if allowed => Some((index, generation)),
+            _ => None,
+        };
+        if endpoint.is_some() {
+            self.events_endpoint = endpoint;
+        }
+        Self::finish(trap, endpoint.map(|_| 0));
     }
 
     /// Найти право текущей задачи по номеру и проверить разрешение.
@@ -764,6 +793,7 @@ impl Kernel {
             SYSCALL_TIMER => self.syscall_timer(trap),
             SYSCALL_SCREEN_TAKE => self.syscall_screen_take(trap),
             SYSCALL_LOG_BIND => self.syscall_log_bind(trap),
+            SYSCALL_EVENTS_BIND => self.syscall_events_bind(trap),
             SYSCALL_LOG_READ => self.syscall_log_read(trap),
             SYSCALL_TIME => {
                 trap.rax = 0;
@@ -1088,6 +1118,8 @@ impl Kernel {
                 trap.rax = 0;
                 trap.rdx = word;
             }
+            // Служба может спросить, не дожидаясь: тогда событий просто нет.
+            None if trap.rsi == 1 => trap.rax = 1,
             None => {
                 self.tasks[self.current[self.cpu]].state = TaskState::AwaitingEvent;
                 self.schedule();
@@ -1310,12 +1342,16 @@ impl Kernel {
         };
         let me = self.current[self.cpu];
         let space = self.tasks[me].address_space;
-        let right = self.tasks[me].rights.get(passed as usize).copied().flatten();
+        // Передать можно одно или два права: номер первого в младшей половине
+        // числа, номер второго, увеличенный на единицу, — в старшей.
+        let (first, second) = if passed == DENIED { (DENIED, 0) } else { (passed & 0xFFFF_FFFF, passed >> 32) };
+        let right = self.tasks[me].rights.get(first as usize).copied().flatten();
+        let extra = second.checked_sub(1).map(|number| self.tasks[me].rights.get(number as usize).copied().flatten());
         let started = memory.and_then(|memory| {
             let pages = memory.len() as u64;
             let name_ok = (1..=MAX_NAME_LENGTH).contains(&name_length)
                 && unsafe { paging::user_range_mapped(space, name_address, name_length) };
-            if !name_ok || length > pages * FRAME_SIZE || (passed != DENIED && right.is_none()) {
+            if !name_ok || length > pages * FRAME_SIZE || (passed != DENIED && right.is_none()) || matches!(extra, Some(None)) {
                 return None;
             }
             let name = unsafe { core::slice::from_raw_parts(name_address as *const u8, name_length as usize) };
@@ -1329,7 +1365,11 @@ impl Kernel {
                 let rest = (length as usize - image.len()).min(FRAME_SIZE as usize);
                 image.extend_from_slice(unsafe { core::slice::from_raw_parts(phys_to_virt(frame) as *const u8, rest) });
             }
-            self.spawn_image(name, &image, alloc::vec![right], false)
+            let rights = match extra {
+                Some(extra) => alloc::vec![right, extra],
+                None => alloc::vec![right],
+            };
+            self.spawn_image(name, &image, rights, false)
         });
         Self::finish(trap, started.map(|id| id as u64));
     }

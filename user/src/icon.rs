@@ -24,6 +24,7 @@ pub enum Icon {
     App,
     Settings,
     Plus,
+    Ai,
 }
 
 impl Icon {
@@ -33,6 +34,7 @@ impl Icon {
             b"Terminal" => Icon::Terminal,
             b"About" => Icon::Info,
             b"Settings" => Icon::Settings,
+            b"Domovoy AI" => Icon::Ai,
             _ => Icon::App,
         }
     }
