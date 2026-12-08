@@ -101,6 +101,8 @@ pub fn main() -> u64 {
     // Общая память оболочки и сетевой службы: в ней ходят данные UDP и TCP.
     let net_buffer = memory_create(1);
     let (Some(model_replies), model_buffer) = (endpoint_create(), memory_create(1)) else { return 1 };
+    // Просьбы к программе, которая говорит с моделью ИИ, и общая с ней память.
+    let (Some(model_requests), model_shared) = (endpoint_create(), memory_create(1)) else { return 1 };
     while let Some(device) = receive(found) {
         if device == 0 {
             break;
@@ -158,6 +160,8 @@ pub fn main() -> u64 {
                         derive_badged(screen_inbox, rights::SEND, screen::BADGE_SETTINGS).unwrap_or(NONE),
                         derive(ai_requests, rights::SEND).unwrap_or(NONE),
                         net_buffer.unwrap_or(NONE),
+                        derive(model_requests, rights::SEND).unwrap_or(NONE),
+                        model_shared.unwrap_or(NONE),
                     ],
                 )
                 .is_some();
@@ -173,6 +177,17 @@ pub fn main() -> u64 {
     }
     // Служба Domovoy AI стартует последней: проверка выше уже показала, что
     // без читателя шины (советник замолчал) система работает как обычно.
+    // Связь с моделью ИИ по сети: второй клиент сетевой службы (метка 2).
+    let connector = [
+        derive(model_requests, rights::RECEIVE),
+        derive_badged(net_inbox, rights::SEND, 2),
+        derive(model_replies, rights::RECEIVE),
+        model_buffer,
+        model_shared,
+    ];
+    if spawn_all(program::CONNECTOR, &connector.map(|right| right.unwrap_or(NONE))).is_none() {
+        return 1;
+    }
     let ai_inbox = derive(ai_requests, rights::RECEIVE).unwrap_or(NONE);
     if spawn(program::AI, [0, ai_inbox, NONE]).is_none() {
         return 1;

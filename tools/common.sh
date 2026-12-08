@@ -34,11 +34,13 @@ make_disk() {
         truncate -s 16M "$DISK"
     fi
     # Программы, которых нет в образе ядра: они лежат на диске файлами.
+    # В DOMOVOY_FILES можно назвать ещё файлы в виде «имя=путь» через пробел.
     (cd "$ROOT/tools/install" && cargo run --quiet --release -- \
         "$DISK" "hello=$ROOT/user/target/x86_64-unknown-none/release/hello" \
         "about=$ROOT/user/target/x86_64-unknown-none/release/about" \
         "settings=$ROOT/user/target/x86_64-unknown-none/release/settings" \
-        "assistant=$ROOT/user/target/x86_64-unknown-none/release/assistant")
+        "assistant=$ROOT/user/target/x86_64-unknown-none/release/assistant" \
+        ${DOMOVOY_FILES:-})
 }
 
 # build_kernel [дополнительные аргументы cargo]

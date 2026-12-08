@@ -3,6 +3,25 @@
 # что оно дошло до конца загрузки. Используется в GitHub Actions.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
+# Сертификаты для проверки защищённых соединений создаются заново при каждом
+# запуске: свой удостоверяющий центр и подписанный им сертификат узла
+# domovoy.test. Сертификат центра попадает на диск системы как доверенный.
+TLS_DIR="$BUILD/tls"
+rm -rf "$TLS_DIR"
+mkdir -p "$TLS_DIR"
+(
+    cd "$TLS_DIR"
+    openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+    openssl req -x509 -new -key ca.key -sha256 -days 2 -subj "/CN=Domovoy test authority" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out ca.pem
+    openssl x509 -in ca.pem -outform DER -out ca.der
+    openssl ecparam -name prime256v1 -genkey -noout -out node.key
+    openssl req -new -key node.key -subj "/CN=domovoy.test" -out node.csr
+    printf "subjectAltName=DNS:domovoy.test\n" > node.ext
+    openssl x509 -req -in node.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha256 -days 2 -extfile node.ext -out node.pem
+) >/dev/null 2>&1
+DOMOVOY_FILES="ca.der=$TLS_DIR/ca.der"
+
 build_kernel --features qemu-exit
 LOG="$BUILD/serial.log"
 rm -f "$LOG"
@@ -11,14 +30,32 @@ rm -f "$LOG"
 # же текстом и отдаёт по TCP ответ, который не помещается в один отрезок.
 NET_PORT_FILE="$BUILD/net-port"
 rm -f "$NET_PORT_FILE"
-python3 - "$NET_PORT_FILE" <<'PYTHON' &
-import socket, sys, threading
+python3 - "$NET_PORT_FILE" "$TLS_DIR" <<'PYTHON' &
+import socket, ssl, sys, threading
 tcp = socket.socket()
 tcp.bind(("127.0.0.1", 0))
 tcp.listen()
 port = tcp.getsockname()[1]
 udp = socket.socket(type=socket.SOCK_DGRAM)
 udp.bind(("127.0.0.1", port))
+# Защищённый узел на следующем порту: TLS 1.3 с сертификатом domovoy.test.
+secure = socket.socket()
+secure.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+secure.bind(("127.0.0.1", port + 1))
+secure.listen()
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.minimum_version = ssl.TLSVersion.TLSv1_3
+context.load_cert_chain(sys.argv[2] + "/node.pem", sys.argv[2] + "/node.key")
+def protected():
+    while True:
+        link, _ = secure.accept()
+        try:
+            with context.wrap_socket(link, server_side=True) as channel:
+                channel.recv(2048)
+                channel.sendall(b"HTTP/1.0 200 OK\r\n\r\ndomovoy tls works\n")
+        except (ssl.SSLError, OSError):
+            pass  # клиент отказался от соединения — так и должно быть при чужом имени
+threading.Thread(target=protected, daemon=True).start()
 open(sys.argv[1], "w").write(str(port))
 def datagrams():
     while True:
@@ -163,6 +200,12 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[shell\] domovoy.test is" 20 || true
     type_line "fetch 10.0.2.2 $NET_PORT"
     wait_for "\[shell\] tcp answer" 30 || true
+    # Защищённое соединение (TLS 1.3): узел предъявляет сертификат,
+    # подписанный доверенным центром. С чужим именем соединения быть не должно.
+    type_line "tls 10.0.2.2 $((NET_PORT + 1)) domovoy.test"
+    wait_for "\[shell\] tls answer" 60 || true
+    type_line "tls 10.0.2.2 $((NET_PORT + 1)) other.test"
+    wait_for "\[shell\] tls failed" 60 || true
     # Настройки: программа из готовых элементов интерфейса. Часовой пояс
     # меняется клавишей и кнопкой, вид часов — переключателем; клавиша q
     # закрывает окно.
@@ -272,6 +315,9 @@ expected=(
     "\[screen\] window Terminal resized to 1186x624"
     "\[screen\] window Terminal minimized"
     "\[shell\] udp answer, 10 bytes: echo hello"
+    "\[connector\] ready, secure connections use TLS 1.3"
+    "\[shell\] tls answer: HTTP/1.0 200 OK"
+    "\[shell\] tls failed at step 2"
     "\[shell\] domovoy.test is 93.184.216.34"
     "\[shell\] tcp answer, 3530 bytes: HTTP/1.0 200 OK"
     "\[ai\] ready, model: built-in rules"

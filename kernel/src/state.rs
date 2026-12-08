@@ -22,7 +22,7 @@ use core::mem::size_of;
 
 /// Стек приложения: четыре страницы на 1 ГиБ выше начала его области.
 const USER_STACK_ADDRESS: u64 = USER_BASE + (1 << 30);
-const USER_STACK_PAGES: u64 = 4;
+const USER_STACK_PAGES: u64 = 32;
 const KERNEL_STACK_FRAMES: u64 = 4;
 
 const MAX_TASKS: usize = 64;
@@ -135,7 +135,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 16] = [
+static PROGRAMS: [(&str, &[u8]); 17] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -152,6 +152,7 @@ static PROGRAMS: [(&str, &[u8]); 16] = [
     program!("clock"),
     program!("terminal"),
     program!("ai"),
+    program!("connector"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 

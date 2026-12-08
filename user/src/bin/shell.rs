@@ -26,6 +26,12 @@ const AI: u64 = 8;
 const AI_PROGRAM: &str = "assistant";
 /// Общая память с сетевой службой: данные UDP и TCP.
 const NET_BUFFER: u64 = 9;
+/// Программа, которая говорит с моделью ИИ по защищённому соединению:
+/// право просить её и общая с ней память.
+const MODEL: u64 = 10;
+const MODEL_BUFFER: u64 = 11;
+/// Файл с доверенным сертификатом: им должны быть подписаны узлы.
+const AUTHORITY_FILE: &str = "ca.der";
 /// Файл с настройками и программа, которой разрешено их менять.
 const SETTINGS_FILE: &str = "settings.dat";
 const SETTINGS_PROGRAM: &str = "settings";
@@ -198,6 +204,40 @@ impl Shell {
         }
     }
 
+    /// Проверить защищённое соединение: `tls A.B.C.D PORT NAME`. Узел должен
+    /// предъявить сертификат на это имя, подписанный доверенным центром.
+    fn secure(&mut self, arguments: &str) {
+        let (target, name) = arguments.match_indices(' ').nth(1).map_or((arguments, ""), |(at, _)| (&arguments[..at], arguments[at + 1..].trim()));
+        let (Some((address, port)), Some(buffer)) = (Self::target(target), memory_map(MODEL_BUFFER)) else {
+            say!("usage: tls A.B.C.D PORT NAME");
+            return;
+        };
+        let shared = unsafe { core::slice::from_raw_parts_mut(buffer, model::BUFFER_BYTES) };
+        let Some(length) = self.request(files::READ, 0, AUTHORITY_FILE).filter(|&length| (length as usize) < model::NAME_AT) else {
+            say!("no trusted certificate on disk ({})", AUTHORITY_FILE);
+            return;
+        };
+        shared[..length as usize].copy_from_slice(&self.shared[files::DATA..files::DATA + length as usize]);
+        let name = &name.as_bytes()[..name.len().min(63)];
+        shared[model::NAME_AT..model::NAME_AT + 64].fill(0);
+        shared[model::NAME_AT..model::NAME_AT + name.len()].copy_from_slice(name);
+        let Some(reply) = derive(self.ticks, rights::SEND) else { return };
+        post_right(MODEL, model::CHECK << 60 | length << 48 | (port as u64) << 32 | address, reply);
+        drop_right(reply);
+        // Ждём ответа, но не вечно.
+        timer(self.ticks, 2000);
+        let answer = receive(self.ticks).filter(|&word| word < note::BASE);
+        timer(self.ticks, 0);
+        match answer {
+            Some(word) if word & model::DONE != 0 => {
+                let line = &shared[..(word & 0xFFF) as usize];
+                say!("tls answer: {}", core::str::from_utf8(line).unwrap_or("not text"));
+            }
+            Some(word) => say!("tls failed at step {}", word & 0xF),
+            None => say!("tls: no answer"),
+        }
+    }
+
     /// Адрес и порт из строки вида `10.0.2.2 80`.
     fn target(arguments: &str) -> Option<(u64, u16)> {
         let (address, port) = arguments.split_once(' ')?;
@@ -261,7 +301,7 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME, tls A.B.C.D PORT NAME"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
@@ -274,6 +314,7 @@ impl Shell {
             "udp" => self.datagram(rest),
             "resolve" => self.resolve(rest),
             "fetch" => self.fetch(rest),
+            "tls" => self.secure(rest),
             "repeat" => self.repeat(rest),
             "mem" => say!("memory in use: {} KiB", memory_in_use()),
             // Проверка сторожа: служба ИИ «зависает», ядро её перезапускает.
