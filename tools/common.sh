@@ -38,12 +38,24 @@ make_disk() {
     # Если не названы, на диск идёт набор настоящих корневых сертификатов:
     # с ним программа связи проверяет узлы в интернете.
     local files="${DOMOVOY_FILES-ca.der=$ROOT/assets/roots/roots.der}"
+    # Проверочная программа Linux: собирается компилятором этой машины как
+    # обычная программа Linux и кладётся на диск без изменений (второй раз —
+    # под именем, при котором она нарочно лезет в чужую память).
+    local linux=""
+    if command -v gcc >/dev/null && [ "$(uname -sm)" = "Linux x86_64" ]; then
+        mkdir -p "$BUILD/linux"
+        gcc -O2 -static-pie -nostdlib -ffreestanding -fno-stack-protector -Wl,-z,max-page-size=0x1000 \
+            -o "$BUILD/linux/lhello" "$ROOT/tools/linux/hello.c"
+        linux="lhello=$BUILD/linux/lhello lhellox=$BUILD/linux/lhello"
+    else
+        echo "Нет gcc для Linux x86_64: проверочная программа Linux на диск не попадёт." >&2
+    fi
     (cd "$ROOT/tools/install" && cargo run --quiet --release -- \
         "$DISK" "hello=$ROOT/user/target/x86_64-unknown-none/release/hello" \
         "about=$ROOT/user/target/x86_64-unknown-none/release/about" \
         "settings=$ROOT/user/target/x86_64-unknown-none/release/settings" \
         "assistant=$ROOT/user/target/x86_64-unknown-none/release/assistant" \
-        $files)
+        $linux $files)
 }
 
 # build_kernel [дополнительные аргументы cargo]

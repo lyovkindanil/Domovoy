@@ -72,6 +72,12 @@ pub fn main() -> u64 {
     // Просьбы к программе, которая говорит с моделью ИИ. Время нужно и ей:
     // по нему она проверяет сроки действия сертификатов.
     let Some(model_requests) = endpoint_create() else { return 1 };
+    // Служба совместимости с Linux: в её канал ядро сообщает о вызовах
+    // программ Linux. Больше никаких прав у неё нет.
+    let Some(linux_inbox) = endpoint_create() else { return 1 };
+    if spawn_all(program::LINUX, &[derive(linux_inbox, rights::RECEIVE).unwrap_or(NONE)]).is_none() {
+        return 1;
+    }
     let clock_rights = [
         clock_ports,
         clock_out,
@@ -193,6 +199,8 @@ pub fn main() -> u64 {
                         derive_badged(ai_requests, rights::SEND, ai::BADGE_SHELL).unwrap_or(NONE),
                         // Право разрешать и запрещать подсказки ИИ ядру.
                         derive(0, rights::MANAGE).unwrap_or(NONE),
+                        // Право назначать службу Linux надзирателем программ Linux.
+                        derive(linux_inbox, rights::SEND).unwrap_or(NONE),
                     ],
                 )
                 .is_some();

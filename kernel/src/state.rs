@@ -69,6 +69,23 @@ const SYSCALL_MEMORY_INFO: u64 = 34;
 const SYSCALL_EVENTS_BIND: u64 = 35;
 const SYSCALL_TASK_NAME: u64 = 36;
 const SYSCALL_HINTS_ALLOW: u64 = 37;
+const SYSCALL_GUEST_SPAWN: u64 = 38;
+const SYSCALL_GUEST_STATE: u64 = 39;
+const SYSCALL_GUEST_COPY: u64 = 40;
+const SYSCALL_GUEST_RESUME: u64 = 41;
+const SYSCALL_GUEST_MAP: u64 = 42;
+/// Сообщения ядра надзирателю гостевых задач. Как и уведомления, они больше
+/// `NOTE`, поэтому программы подделать их не могут.
+const GUEST_WORD: u64 = NOTE | 1 << 31;
+const GUEST_STARTED: u64 = 1;
+const GUEST_CALL: u64 = 2;
+const GUEST_GONE: u64 = 3;
+/// Где надзиратель может выдать гостю память и сколько её всего, в страницах.
+const GUEST_MEMORY_BASE: u64 = USER_BASE + (2 << 30);
+const GUEST_MEMORY_END: u64 = USER_BASE + (32 << 30);
+const MAX_GUEST_PAGES: u64 = 16384;
+/// Сколько байтов памяти гостя надзиратель читает или пишет за один вызов.
+const MAX_GUEST_COPY: u64 = 65536;
 /// Сколько сообщений, отправленных без ожидания, может лежать в канале.
 const POST_QUEUE_LENGTH: usize = 64;
 const SYSCALL_INTERRUPT_DONE: u64 = 21;
@@ -137,7 +154,7 @@ macro_rules! program {
         ($name, include_bytes!(concat!("../../user/target/x86_64-unknown-none/release/", $name)).as_slice())
     };
 }
-static PROGRAMS: [(&str, &[u8]); 17] = [
+static PROGRAMS: [(&str, &[u8]); 18] = [
     program!("init"),
     program!("advisor"),
     program!("ping"),
@@ -155,6 +172,7 @@ static PROGRAMS: [(&str, &[u8]); 17] = [
     program!("terminal"),
     program!("ai"),
     program!("connector"),
+    program!("linux"),
 ];
 pub const PROGRAM_INIT: usize = 0;
 
@@ -232,6 +250,9 @@ enum TaskState {
     AwaitingEvent,
     /// Драйвер ждёт прерывания от своего устройства.
     AwaitingInterrupt(usize),
+    /// Гостевая задача сделала системный вызов и ждёт, пока надзиратель
+    /// его разберёт и продолжит её.
+    Trapped,
     /// Завершилась; её память ещё не возвращена системе.
     Dead,
     /// Место в списке задач свободно.
@@ -260,6 +281,12 @@ struct Task {
     boosted_until: u64,
     /// Участки общей памяти, отображённые в адресное пространство задачи.
     mapped: Vec<usize>,
+    /// Гостевая задача — программа чужой системы (Linux). Её системные
+    /// вызовы ядро не исполняет, а отдаёт надзирателю: в этот канал
+    /// (номер и поколение). Прав у гостя нет.
+    guest: Option<(usize, u32)>,
+    /// Сколько страниц памяти надзиратель выдал гостю.
+    guest_pages: u64,
 }
 
 /// Участок общей памяти.
@@ -361,6 +388,8 @@ pub fn init(log: Log) {
             outgoing_badge: 0,
         boosted_until: 0,
         mapped: Vec::new(),
+        guest: None,
+        guest_pages: 0,
     };
     let mut tasks = Vec::new();
     tasks.push(idle);
@@ -452,6 +481,8 @@ impl Kernel {
             outgoing_badge: 0,
             boosted_until: 0,
             mapped: Vec::new(),
+            guest: None,
+            guest_pages: 0,
         });
         self.current[self.cpus] = self.cpus;
         self.cpus += 1;
@@ -470,11 +501,14 @@ impl Kernel {
     /// кольца 3 в отдельном адресном пространстве.
     pub fn spawn(&mut self, program: usize, rights: Vec<Option<Right>>, may_spawn: bool) -> Option<usize> {
         let &(name, image) = PROGRAMS.get(program)?;
-        self.spawn_image(String::from(name), image, rights, may_spawn)
+        self.spawn_image(String::from(name), image, rights, may_spawn, None)
     }
 
     /// Создать задачу кольца 3 из образа программы (файла ELF).
-    fn spawn_image(&mut self, name: String, image: &[u8], rights: Vec<Option<Right>>, may_spawn: bool) -> Option<usize> {
+    /// Гостевая задача (`guest` — канал её надзирателя) стартует так, как
+    /// программу запускает Linux: на стеке лежат число аргументов, имя
+    /// программы и сведения о системе.
+    fn spawn_image(&mut self, name: String, image: &[u8], rights: Vec<Option<Right>>, may_spawn: bool, guest: Option<(usize, u32)>) -> Option<usize> {
         // Место в списке задач: освободившееся или новое.
         let slot = self.tasks.iter().position(|task| task.state == TaskState::Free);
         if slot.is_none() && self.tasks.len() >= MAX_TASKS {
@@ -488,6 +522,35 @@ impl Kernel {
                 })
             })
         };
+        let stack_top = USER_STACK_ADDRESS + USER_STACK_PAGES * FRAME_SIZE;
+        // Обычная программа стартует как после команды call: стек выровнен
+        // на 16 байт минус адрес возврата.
+        let mut stack_pointer = stack_top - 8;
+        let loaded = loaded.filter(|_| {
+            if guest.is_none() {
+                return true;
+            }
+            // Стек программы Linux: число аргументов, их адреса, пустое
+            // окружение и вспомогательный список (размер страницы и 16
+            // случайных байтов). Сами строки лежат выше.
+            let (name_at, random_at) = (stack_top - 32, stack_top - 64);
+            let mut random = [0u8; 16];
+            for (index, byte) in random.iter_mut().enumerate() {
+                let mixed = (crate::arch::read_tsc() ^ self.ticks.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                *byte = (mixed >> (8 * (index % 8))) as u8 ^ (mixed >> 56) as u8;
+            }
+            let words = [1, name_at, 0, 0, 6, FRAME_SIZE, 25, random_at, 0, 0];
+            let mut vector = [0u8; 80];
+            for (place, word) in vector.chunks_exact_mut(8).zip(words) {
+                place.copy_from_slice(&word.to_le_bytes());
+            }
+            stack_pointer = random_at - vector.len() as u64;
+            unsafe {
+                paging::copy_to_user(address_space, name_at, name.as_bytes()).is_some()
+                    && paging::copy_to_user(address_space, random_at, &random).is_some()
+                    && paging::copy_to_user(address_space, stack_pointer, &vector).is_some()
+            }
+        });
         // У каждой задачи свой стек ядра: на нём лежит её кадр прерывания.
         let stack = self.free_stacks.pop().or_else(|| {
             let stack = phys_to_virt(frames().allocate_contiguous(KERNEL_STACK_FRAMES)?);
@@ -509,8 +572,7 @@ impl Kernel {
             trap.rip = entry;
             trap.cs = gdt::USER_CODE as u64;
             trap.rflags = 0x202; // прерывания разрешены
-            // Как после команды call: стек выровнен на 16 байт минус адрес возврата.
-            trap.rsp = USER_STACK_ADDRESS + USER_STACK_PAGES * FRAME_SIZE - 8;
+            trap.rsp = stack_pointer;
             trap.ss = gdt::USER_DATA as u64;
             frame
         };
@@ -527,6 +589,8 @@ impl Kernel {
             outgoing_badge: 0,
             boosted_until: 0,
             mapped: Vec::new(),
+            guest,
+            guest_pages: 0,
         };
         let id = match slot {
             Some(slot) => {
@@ -641,6 +705,9 @@ impl Kernel {
         self.release_rights(self.current[self.cpu]);
         self.tasks_killed += 1;
         self.publish(EVENT_TASK_KILLED, self.current[self.cpu]);
+        if let Some(supervisor) = self.tasks[self.current[self.cpu]].guest {
+            self.post_guest(supervisor, GUEST_GONE, self.current[self.cpu]);
+        }
         self.schedule();
     }
 
@@ -800,6 +867,19 @@ impl Kernel {
     }
 
     pub fn on_syscall(&mut self, trap: &mut TrapFrame) {
+        // Вызовы гостевой задачи ядро не исполняет: они написаны для другой
+        // системы. Задача замирает, а разбирает вызов её надзиратель.
+        let me = self.current[self.cpu];
+        if let Some(supervisor) = self.tasks[me].guest {
+            if !self.endpoints[supervisor.0].alive || self.endpoints[supervisor.0].generation != supervisor.1 {
+                self.kill_current("its supervisor is gone", trap.rip);
+                return;
+            }
+            self.tasks[me].state = TaskState::Trapped;
+            self.post_guest(supervisor, GUEST_CALL, me);
+            self.schedule();
+            return;
+        }
         match trap.rax {
             SYSCALL_LOG => self.syscall_log(trap),
             SYSCALL_SEND | SYSCALL_SEND_RIGHT => self.syscall_send(trap),
@@ -879,6 +959,11 @@ impl Kernel {
             SYSCALL_EVENTS_BIND => self.syscall_events_bind(trap),
             SYSCALL_TASK_NAME => self.syscall_task_name(trap),
             SYSCALL_HINTS_ALLOW => self.syscall_hints_allow(trap),
+            SYSCALL_GUEST_SPAWN => self.syscall_guest_spawn(trap),
+            SYSCALL_GUEST_STATE => self.syscall_guest_state(trap),
+            SYSCALL_GUEST_COPY => self.syscall_guest_copy(trap),
+            SYSCALL_GUEST_RESUME => self.syscall_guest_resume(trap),
+            SYSCALL_GUEST_MAP => self.syscall_guest_map(trap),
             SYSCALL_LOG_READ => self.syscall_log_read(trap),
             SYSCALL_TIME => {
                 trap.rax = 0;
@@ -1126,6 +1211,14 @@ impl Kernel {
         }
         for right in queued {
             self.right_gone(right);
+        }
+        // Гости, ждавшие этого надзирателя, уже никого не дождутся.
+        for task in 0..self.tasks.len() {
+            if self.tasks[task].state == TaskState::Trapped && self.tasks[task].guest.is_some_and(|(endpoint, _)| endpoint == index) {
+                let _ = writeln!(self.log, "[kernel] task '{}' ended: its supervisor is gone", self.tasks[task].name);
+                self.tasks[task].state = TaskState::Dead;
+                self.tasks_killed += 1;
+            }
         }
         refused
     }
@@ -1486,9 +1579,189 @@ impl Kernel {
                 Some(extra) => alloc::vec![right, extra],
                 None => alloc::vec![right],
             };
-            self.spawn_image(name, &image, rights, false)
+            self.spawn_image(name, &image, rights, false, None)
         });
         Self::finish(trap, started.map(|id| id as u64));
+    }
+
+    /// Положить в канал надзирателя сообщение ядра о его госте.
+    fn post_guest(&mut self, supervisor: (usize, u32), kind: u64, task: usize) {
+        let (index, generation) = supervisor;
+        if !self.endpoints[index].alive || self.endpoints[index].generation != generation {
+            return;
+        }
+        let word = GUEST_WORD | kind << 16 | task as u64;
+        match self.tasks.iter().position(|task| task.state == TaskState::Receiving(index)) {
+            Some(receiver) => self.deliver(receiver, word, None, 0),
+            None => self.endpoints[index].queue.push_back((word, 0, None)),
+        }
+    }
+
+    /// Запустить программу другой системы гостевой задачей. Образ — в общей
+    /// памяти, как у `spawn_image`; в R9 — право отправлять в канал
+    /// надзирателя. Прав гость не получает никаких: всё, что он может, —
+    /// просить надзирателя.
+    fn syscall_guest_spawn(&mut self, trap: &mut TrapFrame) {
+        let (length, name_address, name_length) = (trap.rdx, trap.r10, trap.r8);
+        let launcher = matches!(self.right(trap.rdi, RIGHT_SEND), Ok(Object::Launcher));
+        let supervisor = match self.right(trap.r9, RIGHT_SEND) {
+            Ok(Object::Endpoint { index, generation }) if launcher => Some((index, generation)),
+            _ => None,
+        };
+        let memory = match self.right(trap.rsi, RIGHT_RECEIVE) {
+            Ok(Object::Memory { index }) => self.shared_memories[index].as_ref().map(|shared| shared.frames.clone()),
+            _ => None,
+        };
+        let space = self.tasks[self.current[self.cpu]].address_space;
+        let started = supervisor.zip(memory).and_then(|(supervisor, memory)| {
+            let name_ok = (1..=MAX_NAME_LENGTH).contains(&name_length)
+                && unsafe { paging::user_range_mapped(space, name_address, name_length) };
+            if !name_ok || length > memory.len() as u64 * FRAME_SIZE {
+                return None;
+            }
+            let name = unsafe { core::slice::from_raw_parts(name_address as *const u8, name_length as usize) };
+            if !name.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-') {
+                return None;
+            }
+            let name = String::from(core::str::from_utf8(name).ok()?);
+            let mut image = Vec::with_capacity(length as usize);
+            for frame in memory {
+                let rest = (length as usize - image.len()).min(FRAME_SIZE as usize);
+                image.extend_from_slice(unsafe { core::slice::from_raw_parts(phys_to_virt(frame) as *const u8, rest) });
+            }
+            let id = self.spawn_image(name, &image, Vec::new(), false, Some(supervisor))?;
+            self.post_guest(supervisor, GUEST_STARTED, id);
+            Some(id)
+        });
+        Self::finish(trap, started.map(|id| id as u64));
+    }
+
+    /// Гость, которым распоряжается вызывающий: у того есть право читать
+    /// канал надзирателя, а гость ждёт разбора своего вызова.
+    fn guest(&mut self, right: u64, task: u64) -> Option<usize> {
+        let Ok(Object::Endpoint { index, generation }) = self.right(right, RIGHT_RECEIVE) else { return None };
+        let task = task as usize;
+        let waiting = task >= self.cpus
+            && task < self.tasks.len()
+            && self.tasks[task].state == TaskState::Trapped
+            && self.tasks[task].guest == Some((index, generation));
+        waiting.then_some(task)
+    }
+
+    /// Что гость просит: номер вызова и шесть его аргументов, как их
+    /// передаёт Linux, и имя гостя — девять чисел в память надзирателя.
+    fn syscall_guest_state(&mut self, trap: &mut TrapFrame) {
+        let space = self.tasks[self.current[self.cpu]].address_space;
+        let guest = self.guest(trap.rdi, trap.rsi).filter(|_| unsafe { paging::user_range_writable(space, trap.rdx, 72) });
+        let Some(guest) = guest else {
+            trap.rax = DENIED;
+            return;
+        };
+        let frame = unsafe { &*self.tasks[guest].frame };
+        let mut name = [0u8; 16];
+        let bytes = self.tasks[guest].name.as_bytes();
+        name[..bytes.len().min(16)].copy_from_slice(&bytes[..bytes.len().min(16)]);
+        let (first, second) = name.split_at(8);
+        let words = [
+            frame.rax,
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+            frame.r8,
+            frame.r9,
+            u64::from_le_bytes(first.try_into().unwrap_or([0; 8])),
+            u64::from_le_bytes(second.try_into().unwrap_or([0; 8])),
+        ];
+        for (index, word) in words.into_iter().enumerate() {
+            unsafe { ((trap.rdx + index as u64 * 8) as *mut u64).write_unaligned(word) };
+        }
+        trap.rax = 0;
+    }
+
+    /// Прочитать память гостя (R9 = 0) или записать в неё (R9 = 1). Гостю
+    /// доступно только то, что и так его: чужой памяти вызов не касается.
+    fn syscall_guest_copy(&mut self, trap: &mut TrapFrame) {
+        let (address, local, length, write) = (trap.rdx, trap.r10, trap.r8, trap.r9 == 1);
+        let space = self.tasks[self.current[self.cpu]].address_space;
+        let Some(guest) = self.guest(trap.rdi, trap.rsi).filter(|_| length <= MAX_GUEST_COPY && trap.r9 <= 1) else {
+            trap.rax = DENIED;
+            return;
+        };
+        let guest_space = self.tasks[guest].address_space;
+        let allowed = unsafe {
+            if write {
+                paging::user_range_mapped(space, local, length) && paging::user_range_writable(guest_space, address, length)
+            } else {
+                paging::user_range_writable(space, local, length) && paging::user_range_mapped(guest_space, address, length)
+            }
+        };
+        if !allowed {
+            trap.rax = DENIED;
+            return;
+        }
+        let mut done = 0;
+        while done < length {
+            let offset = (address + done) % FRAME_SIZE;
+            let count = (FRAME_SIZE - offset).min(length - done);
+            let Some(frame) = (unsafe { paging::user_frame(guest_space, address + done) }) else { break };
+            let (theirs, ours) = ((phys_to_virt(frame) + offset) as *mut u8, (local + done) as *mut u8);
+            unsafe {
+                if write {
+                    core::ptr::copy_nonoverlapping(ours, theirs, count as usize);
+                } else {
+                    core::ptr::copy_nonoverlapping(theirs, ours, count as usize);
+                }
+            }
+            done += count;
+        }
+        trap.rax = if done == length { 0 } else { DENIED };
+    }
+
+    /// Продолжить гостя с ответом на его вызов (R10 = 0) или завершить его
+    /// с кодом (R10 = 1).
+    fn syscall_guest_resume(&mut self, trap: &mut TrapFrame) {
+        let Some(guest) = self.guest(trap.rdi, trap.rsi).filter(|_| trap.r10 <= 1) else {
+            trap.rax = DENIED;
+            return;
+        };
+        if trap.r10 == 0 {
+            unsafe { (*self.tasks[guest].frame).rax = trap.rdx };
+            self.tasks[guest].state = TaskState::Ready;
+        } else {
+            if trap.rdx == 0 {
+                self.clean_exits += 1;
+            } else {
+                self.failed_exits += 1;
+            }
+            let _ = writeln!(self.log, "[kernel] task '{}' exited with code {}", self.tasks[guest].name, trap.rdx);
+            self.tasks[guest].state = TaskState::Dead;
+            self.release_rights(guest);
+            self.publish(EVENT_TASK_EXITED, guest);
+        }
+        trap.rax = 0;
+    }
+
+    /// Выдать гостю память: R10 страниц с адреса RDX, заполненных нулями,
+    /// для чтения и записи. Только в отведённой области и не больше предела.
+    fn syscall_guest_map(&mut self, trap: &mut TrapFrame) {
+        let (address, pages) = (trap.rdx, trap.r10);
+        let Some(guest) = self.guest(trap.rdi, trap.rsi) else {
+            trap.rax = DENIED;
+            return;
+        };
+        let fits = address % FRAME_SIZE == 0
+            && address >= GUEST_MEMORY_BASE
+            && pages <= MAX_GUEST_PAGES - self.tasks[guest].guest_pages
+            && address.checked_add(pages * FRAME_SIZE).is_some_and(|end| end <= GUEST_MEMORY_END);
+        if !fits {
+            trap.rax = DENIED;
+            return;
+        }
+        let space = self.tasks[guest].address_space;
+        self.tasks[guest].guest_pages += pages;
+        let mapped = (0..pages).all(|page| unsafe { paging::ensure_user_page(space, address + page * FRAME_SIZE, true, false).is_some() });
+        trap.rax = if mapped { 0 } else { DENIED };
     }
 
     /// Дождаться прерывания от устройства. Возвращает, сколько их пришло.

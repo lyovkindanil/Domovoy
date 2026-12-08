@@ -160,3 +160,8 @@ pub fn port_write(port: u16, width: u64, value: u32) {
         }
     }
 }
+
+/// Счётчик тактов процессора: меняется непредсказуемо быстро.
+pub fn read_tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}

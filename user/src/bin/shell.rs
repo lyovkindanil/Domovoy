@@ -37,6 +37,8 @@ const FILES_REPLIES: u64 = 12;
 const AI_CONTROL: u64 = 13;
 /// Право разрешать и запрещать ядру подсказки ИИ.
 const AI_BUS: u64 = 14;
+/// Право назначать службу Linux надзирателем: с ним запускаются программы Linux.
+const LINUX: u64 = 15;
 /// Файл с доверенным сертификатом: им должны быть подписаны узлы.
 const AUTHORITY_FILE: &str = "ca.der";
 /// Ключ доступа к модели Claude. Лежит только на зашифрованном диске.
@@ -178,6 +180,20 @@ impl Shell {
         match spawn_image(LAUNCHER, BUFFER, size, name, passed) {
             Some(_) => say!("started {} from disk ({} bytes)", name, size),
             None => say!("cannot start {}: not a program", name),
+        }
+    }
+
+    /// Запустить программу Linux: тот же файл, что работает в Linux, без
+    /// изменений. Её системные вызовы разбирает служба Linux.
+    fn foreign(&mut self, name: &str) {
+        let Some(size) = self.request(files::READ, 0, name) else {
+            say!("no such program: {}", name);
+            return;
+        };
+        self.shared.copy_within(files::DATA..files::DATA + size as usize, 0);
+        match guest::spawn(LAUNCHER, BUFFER, size, name, LINUX) {
+            Some(_) => say!("started the Linux program {} from disk ({} bytes)", name, size),
+            None => say!("cannot start {}: not a Linux program Domovoy can run", name),
         }
     }
 
@@ -448,7 +464,7 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME, tls A.B.C.D PORT NAME, ask QUESTION, model"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, linux NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME, tls A.B.C.D PORT NAME, ask QUESTION, model"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
@@ -458,6 +474,7 @@ impl Shell {
                 None => say!("usage: write NAME TEXT"),
             },
             "run" => self.run(rest, NONE),
+            "linux" => self.foreign(rest),
             "open" => self.run(rest, Self::windows_for(rest)),
             "ping" => self.ping(rest),
             "udp" => self.datagram(rest),

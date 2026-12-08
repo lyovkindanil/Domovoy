@@ -43,6 +43,7 @@ pub mod program {
     pub const TERMINAL: u64 = 14;
     pub const AI: u64 = 15;
     pub const CONNECTOR: u64 = 16;
+    pub const LINUX: u64 = 17;
 }
 
 /// Виды событий, которые ядро публикует в ИИ-шину.
@@ -92,6 +93,11 @@ const SYS_MEMORY_INFO: u64 = 34;
 const SYS_EVENTS_BIND: u64 = 35;
 const SYS_TASK_NAME: u64 = 36;
 const SYS_HINTS_ALLOW: u64 = 37;
+const SYS_GUEST_SPAWN: u64 = 38;
+const SYS_GUEST_STATE: u64 = 39;
+const SYS_GUEST_COPY: u64 = 40;
+const SYS_GUEST_RESUME: u64 = 41;
+const SYS_GUEST_MAP: u64 = 42;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -299,6 +305,80 @@ pub fn task_name(bus: u64, task: u64) -> Option<[u8; 16]> {
         name[part as usize * 8..][..8].copy_from_slice(&bytes.to_le_bytes());
     }
     Some(name)
+}
+
+/// Гостевые задачи — программы другой системы (Linux), запущенные без
+/// изменений. Их системные вызовы ядро не исполняет, а передаёт
+/// надзирателю: сообщениями в его канал. Надзиратель читает, что гость
+/// просит, делает это сам и продолжает гостя с ответом.
+pub mod guest {
+    use super::*;
+
+    /// Сообщение ядра о госте: вид и номер задачи. Программы такие числа
+    /// отправлять не могут.
+    pub const WORD: u64 = note::BASE | 1 << 31;
+    pub const STARTED: u64 = 1;
+    pub const CALL: u64 = 2;
+    pub const GONE: u64 = 3;
+    /// С этого адреса надзиратель может выдавать гостю память.
+    pub const MEMORY_BASE: u64 = 0x80_8000_0000;
+    pub const MEMORY_END: u64 = 0x88_0000_0000;
+
+    /// Разобрать сообщение ядра: вид и номер гостевой задачи.
+    pub fn message(word: u64) -> Option<(u64, u64)> {
+        (word & WORD == WORD).then_some((word >> 16 & 0xFF, word & 0xFFFF))
+    }
+
+    /// Вызов гостя: номер и аргументы, как их передаёт Linux, и имя гостя.
+    pub struct Call {
+        pub number: u64,
+        pub arguments: [u64; 6],
+        pub name: [u8; 16],
+    }
+
+    /// Запустить программу Linux из общей памяти. Нужны право запускать
+    /// программы и право отправлять в канал надзирателя.
+    pub fn spawn(launcher: u64, memory: u64, length: u64, name: &str, supervisor: u64) -> Option<u64> {
+        value(syscall6(SYS_GUEST_SPAWN, launcher, memory, length, name.as_ptr() as u64, name.len() as u64, supervisor))
+    }
+
+    /// Что гость просит.
+    pub fn state(inbox: u64, task: u64) -> Option<Call> {
+        let mut words = [0u64; 9];
+        if syscall(SYS_GUEST_STATE, inbox, task, words.as_mut_ptr() as u64, 0).0 != 0 {
+            return None;
+        }
+        let mut call = Call { number: words[0], arguments: [0; 6], name: [0; 16] };
+        call.arguments.copy_from_slice(&words[1..7]);
+        call.name[..8].copy_from_slice(&words[7].to_le_bytes());
+        call.name[8..].copy_from_slice(&words[8].to_le_bytes());
+        Some(call)
+    }
+
+    /// Прочитать память гостя.
+    pub fn read(inbox: u64, task: u64, address: u64, buffer: &mut [u8]) -> bool {
+        syscall6(SYS_GUEST_COPY, inbox, task, address, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0).0 == 0
+    }
+
+    /// Записать в память гостя.
+    pub fn write(inbox: u64, task: u64, address: u64, data: &[u8]) -> bool {
+        syscall6(SYS_GUEST_COPY, inbox, task, address, data.as_ptr() as u64, data.len() as u64, 1).0 == 0
+    }
+
+    /// Продолжить гостя: его вызов вернёт `value`.
+    pub fn resume(inbox: u64, task: u64, value: u64) -> bool {
+        syscall(SYS_GUEST_RESUME, inbox, task, value, 0).0 == 0
+    }
+
+    /// Завершить гостя с кодом.
+    pub fn end(inbox: u64, task: u64, code: u64) -> bool {
+        syscall(SYS_GUEST_RESUME, inbox, task, code, 1).0 == 0
+    }
+
+    /// Выдать гостю `pages` страниц памяти с адреса `address`.
+    pub fn map(inbox: u64, task: u64, address: u64, pages: u64) -> bool {
+        syscall(SYS_GUEST_MAP, inbox, task, address, pages).0 == 0
+    }
 }
 
 pub fn two_rights(first: u64, second: u64) -> u64 {

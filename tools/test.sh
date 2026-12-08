@@ -228,6 +228,12 @@ if wait_for "domovoy: boot ok" 240; then
     type_line "cat memo"
     type_line "run hello"
     wait_for "\[hello\] my rights" 40 || true
+    # Программа Linux, собранная для Linux и не изменённая: её вызовы
+    # разбирает служба linux. Под вторым именем она лезет в чужую память.
+    type_line "linux lhello"
+    wait_for "task 'lhello' exited with code 7" 40 || true
+    type_line "linux lhellox"
+    wait_for "\[linux\] lhellox was stopped by the system" 40 || true
     type_line "ping 10.0.2.2"
     wait_for "\[shell\] 10.0.2.2 answered" 40 || true
     # Защищённое соединение (TLS 1.3): узел предъявляет сертификат,
@@ -551,6 +557,16 @@ expected=(
     "\[shell\] started hello from disk"
     "\[hello\] hello from a program loaded from the encrypted disk"
     "\[hello\] my rights: none, as expected"
+    "\[linux\] ready, Linux programs run as guests without kernel rights"
+    "\[shell\] started the Linux program lhello from disk"
+    "\[linux\] lhello: Hello from a Linux program, started as lhello"
+    "\[linux\] lhello: system: Linux on x86_64"
+    "\[linux\] lhello: memory: heap sum 1578586, fresh map zero bytes 65536"
+    "\[linux\] lhello: unknown call refused politely"
+    "\[kernel\] task 'lhello' exited with code 7"
+    "\[linux\] lhellox: now touching memory that is not mine"
+    "\[kernel\] task 'lhellox' killed: "
+    "\[linux\] lhellox was stopped by the system"
     "task 'hello' exited with code 0"
     "\[net\] address 10.0.2.15 given by the network, gateway 10.0.2.2"
     "\[net\] 10.0.2.2 answered ping, the network works"
