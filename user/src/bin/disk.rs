@@ -12,6 +12,8 @@
 
 use domovoy_user::*;
 
+/// Сколько тиков таймера ждём ответа диска на один запрос.
+const REQUEST_TIMEOUT: u64 = 1000;
 const PORTS: u64 = 0;
 const MEMORY: u64 = 1;
 /// Канал с клиентом: по нему приходят запросы и уходят ответы.
@@ -109,8 +111,10 @@ impl Disk {
             // Ждём, пока устройство отметит запрос выполненным.
             let used_offset = (16 * self.queue_size + 6 + 2 * self.queue_size).next_multiple_of(PAGE);
             let used = local(self.queue + used_offset) as *const u16;
-            let mut done = false;
-            for _ in 0..1_000_000u32 {
+            // Срок считаем по часам, а не по числу проверок: на медленной
+            // машине диск может отвечать долго.
+            let (mut done, deadline) = (false, time() + REQUEST_TIMEOUT);
+            while time() < deadline {
                 if used.add(1).read_volatile() != self.seen {
                     done = true;
                     break;
