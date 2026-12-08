@@ -178,6 +178,39 @@ impl Shell {
         (parts == 4).then_some(address)
     }
 
+    /// Отправить данные узлу через сетевую службу и дождаться ответа: он
+    /// окажется в начале общей памяти. Возвращает его длину.
+    fn transfer(shared: &mut [u8], kind: u64, address: u64, port: u16, data: &[u8]) -> Option<usize> {
+        let length = data.len().min(255);
+        shared[..length].copy_from_slice(&data[..length]);
+        if !send(NET, kind << 56 | (length as u64) << 48 | (port as u64) << 32 | address) {
+            return None;
+        }
+        let received = receive(NET_REPLIES).filter(|&received| received != net::FAILED)?;
+        Some((received as usize).min(net::BUFFER_BYTES))
+    }
+
+    /// Узнать адрес узла по имени. Сервер имён можно указать: `resolve
+    /// NAME A.B.C.D PORT`, иначе спрашиваем тот, что даёт сеть.
+    fn resolve(&mut self, arguments: &str) {
+        let mut parts = arguments.split(' ');
+        let name = parts.next().unwrap_or("");
+        let server = parts.next().and_then(Self::address).unwrap_or(net::dns::SERVER);
+        let port = parts.next().and_then(|port| port.parse::<u16>().ok()).unwrap_or(net::dns::PORT);
+        let id = time() as u16 ^ 0x5A5A;
+        let mut question = [0u8; 255];
+        let (Some(length), Some(shared)) = (net::dns::question(name, id, &mut question), self.net_shared.as_deref_mut()) else {
+            say!("usage: resolve NAME");
+            return;
+        };
+        let found = Self::transfer(shared, net::UDP, server, port, &question[..length])
+            .and_then(|received| net::dns::answer(&shared[..received], id));
+        match found {
+            Some([a, b, c, d]) => say!("{} is {}.{}.{}.{}", name, a, b, c, d),
+            None => say!("cannot resolve {}", name),
+        }
+    }
+
     /// Обмен данными с узлом по UDP или TCP: отправляем `data`, показываем
     /// начало ответа.
     fn exchange(&mut self, kind: u64, arguments: &str, data: &[u8]) {
@@ -187,16 +220,10 @@ impl Shell {
             say!("usage: udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT");
             return;
         };
-        let length = data.len().min(255);
-        shared[..length].copy_from_slice(&data[..length]);
-        if !send(NET, kind << 56 | (length as u64) << 48 | (port as u64) << 32 | address) {
-            say!("no network service");
-            return;
-        }
         let name = if kind == net::UDP { "udp" } else { "tcp" };
-        match receive(NET_REPLIES) {
-            Some(received) if received != net::FAILED => {
-                let answer = &shared[..(received as usize).min(net::BUFFER_BYTES)];
+        match Self::transfer(shared, kind, address, port, data) {
+            Some(received) => {
+                let answer = &shared[..received];
                 let line = answer.split(|&byte| byte == b'\r' || byte == b'\n').next().unwrap_or(&[]);
                 let shown = core::str::from_utf8(&line[..line.len().min(60)]).unwrap_or("not text");
                 say!("{} answer, {} bytes: {}", name, received, shown);
@@ -225,7 +252,7 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
@@ -242,6 +269,7 @@ impl Shell {
                 data[..length].copy_from_slice(&text.as_bytes()[..length]);
                 self.exchange(net::UDP, target, &data[..length]);
             }
+            "resolve" => self.resolve(rest),
             "fetch" => self.exchange(net::TCP, rest, b"GET / HTTP/1.0\r\nHost: domovoy\r\n\r\n"),
             "repeat" => self.repeat(rest),
             "mem" => say!("memory in use: {} KiB", memory_in_use()),

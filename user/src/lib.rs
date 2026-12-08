@@ -646,6 +646,71 @@ pub mod net {
     /// Размер общей памяти клиента и службы в байтах.
     pub const BUFFER_BYTES: usize = 4096;
     pub const FAILED: u64 = 0xFFFF_FFFF;
+
+    /// Имена узлов: как спросить у сервера имён адрес и разобрать ответ.
+    /// Сам вопрос уходит датаграммой UDP на порт 53.
+    pub mod dns {
+        /// Сервер имён по умолчанию (его даёт виртуальная сеть QEMU) и порт.
+        pub const SERVER: u64 = 10 << 24 | 2 << 8 | 3;
+        pub const PORT: u16 = 53;
+
+        /// Собрать вопрос «какой адрес IPv4 у этого имени». Возвращает длину.
+        pub fn question(name: &str, id: u16, out: &mut [u8]) -> Option<usize> {
+            if name.is_empty() || name.len() + 18 > out.len() {
+                return None;
+            }
+            out[..12].copy_from_slice(&[(id >> 8) as u8, id as u8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+            let mut at = 12;
+            for label in name.split('.') {
+                if label.is_empty() || label.len() > 63 {
+                    return None;
+                }
+                out[at] = label.len() as u8;
+                out[at + 1..at + 1 + label.len()].copy_from_slice(label.as_bytes());
+                at += 1 + label.len();
+            }
+            // Конец имени, затем вид записи (адрес IPv4) и класс (интернет).
+            out[at..at + 5].copy_from_slice(&[0, 0, 1, 0, 1]);
+            Some(at + 5)
+        }
+
+        /// Пропустить имя в ответе: метки до нуля или ссылка на прежнее имя.
+        fn skip_name(reply: &[u8], mut at: usize) -> Option<usize> {
+            loop {
+                let length = *reply.get(at)? as usize;
+                if length >= 0xC0 {
+                    return Some(at + 2);
+                }
+                at += 1 + length;
+                if length == 0 {
+                    return Some(at);
+                }
+            }
+        }
+
+        /// Достать из ответа первый адрес IPv4.
+        pub fn answer(reply: &[u8], id: u16) -> Option<[u8; 4]> {
+            let number = |at: usize| Some(u16::from_be_bytes([*reply.get(at)?, *reply.get(at + 1)?]));
+            // Это ответ на наш вопрос, и сервер не сообщил об ошибке.
+            if number(0)? != id || reply[2] & 0x80 == 0 || reply[3] & 0x0F != 0 {
+                return None;
+            }
+            let mut at = 12;
+            for _ in 0..number(4)? {
+                at = skip_name(reply, at)? + 4;
+            }
+            for _ in 0..number(6)? {
+                at = skip_name(reply, at)?;
+                let (kind, length) = (number(at)?, number(at + 8)? as usize);
+                at += 10;
+                if kind == 1 && length == 4 {
+                    return reply.get(at..at + 4)?.try_into().ok();
+                }
+                at += length;
+            }
+            None
+        }
+    }
 }
 
 /// Как клиент разговаривает с файловой службой. Запрос — одно число:

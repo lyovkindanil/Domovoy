@@ -23,6 +23,11 @@ open(sys.argv[1], "w").write(str(port))
 def datagrams():
     while True:
         data, sender = udp.recvfrom(2048)
+        if len(data) > 12 and data[2:6] == b"\x01\x00\x00\x01":
+            # Вопрос сервера имён: на любое имя отвечаем одним адресом.
+            record = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04" + bytes([93, 184, 216, 34])
+            udp.sendto(data[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + data[12:] + record, sender)
+            continue
         udp.sendto(b"echo " + data, sender)
 threading.Thread(target=datagrams, daemon=True).start()
 while True:
@@ -154,6 +159,8 @@ if wait_for "domovoy: boot ok" 240; then
     # виртуальной машине он виден по адресу шлюза 10.0.2.2).
     type_line "udp 10.0.2.2 $NET_PORT hello"
     wait_for "\[shell\] udp answer" 20 || true
+    type_line "resolve domovoy.test 10.0.2.2 $NET_PORT"
+    wait_for "\[shell\] domovoy.test is" 20 || true
     type_line "fetch 10.0.2.2 $NET_PORT"
     wait_for "\[shell\] tcp answer" 30 || true
     # Настройки: программа из готовых элементов интерфейса. Часовой пояс
@@ -265,6 +272,7 @@ expected=(
     "\[screen\] window Terminal resized to 1186x624"
     "\[screen\] window Terminal minimized"
     "\[shell\] udp answer, 10 bytes: echo hello"
+    "\[shell\] domovoy.test is 93.184.216.34"
     "\[shell\] tcp answer, 3530 bytes: HTTP/1.0 200 OK"
     "\[ai\] ready, model: built-in rules"
     "\[assistant\] ai service answered"
