@@ -192,7 +192,7 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, ping A.B.C.D"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
@@ -204,6 +204,10 @@ impl Shell {
             "ping" => self.ping(rest),
             "repeat" => self.repeat(rest),
             "mem" => say!("memory in use: {} KiB", memory_in_use()),
+            // Проверка сторожа: служба ИИ «зависает», ядро её перезапускает.
+            "stall" => {
+                post(AI, ai::STALL);
+            }
             _ => say!("unknown command: {} (try help)", command),
         }
     }

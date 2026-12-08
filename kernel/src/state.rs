@@ -78,6 +78,10 @@ const SYSCALL_TIME: u64 = 23;
 const NOTE: u64 = 0xFFFF_FFFF_0000_0000;
 const NOTE_INTERRUPT: u64 = 1;
 const NOTE_TIMER: u64 = 2;
+/// Сколько тиков таймера служба ИИ может не читать события, прежде чем
+/// сторож сочтёт её зависшей, и сколько раз он её перезапустит.
+const AI_PATIENCE_TICKS: u64 = 300;
+const MAX_AI_RESTARTS: u64 = 8;
 const NOTE_LOG: u64 = 4;
 /// В ИИ-шине появились события (для службы ИИ).
 const NOTE_AI: u64 = 8;
@@ -317,6 +321,11 @@ pub struct Kernel {
     log_endpoint: Option<(usize, u32)>,
     /// Канал службы ИИ: туда ядро сообщает, что в шине есть события.
     events_endpoint: Option<(usize, u32)>,
+    /// Задача службы ИИ, за которой следит сторож, и тик, с которого в шине
+    /// лежат события, а служба их не забирает (0 — таких нет).
+    ai_service: Option<usize>,
+    events_unread_since: u64,
+    ai_restarts: u64,
     log_announced: bool,
     pub port_accesses: u64,
     pub device_interrupts: u64,
@@ -379,6 +388,9 @@ pub fn init(log: Log) {
         power_off: None,
         log_endpoint: None,
         events_endpoint: None,
+        ai_service: None,
+        events_unread_since: 0,
+        ai_restarts: 0,
         log_announced: false,
         port_accesses: 0,
         device_interrupts: 0,
@@ -600,6 +612,7 @@ impl Kernel {
                 }
             }
         }
+        self.watch_ai();
         let before = self.current[self.cpu];
         self.schedule();
         if before >= self.cpus && self.current[self.cpu] != before {
@@ -640,6 +653,9 @@ impl Kernel {
         if let Some((endpoint, generation)) = self.events_endpoint {
             if self.endpoints[endpoint].alive && self.endpoints[endpoint].generation == generation {
                 self.post_note(endpoint, NOTE_AI);
+                if self.events_unread_since == 0 && !self.events.is_empty() {
+                    self.events_unread_since = self.ticks.max(1);
+                }
             } else {
                 self.events_endpoint = None;
             }
@@ -655,8 +671,50 @@ impl Kernel {
         };
         if endpoint.is_some() {
             self.events_endpoint = endpoint;
+            self.ai_service = Some(self.current[self.cpu]);
+            self.events_unread_since = 0;
+            // События, накопившиеся до этого, служба тоже должна увидеть.
+            if let (Some((index, _)), false) = (endpoint, self.events.is_empty()) {
+                self.events_unread_since = self.ticks.max(1);
+                self.post_note(index, NOTE_AI);
+            }
         }
         Self::finish(trap, endpoint.map(|_| 0));
+    }
+
+    /// Сторож службы ИИ. Если в шине давно лежат события, а служба их не
+    /// забирает, она зависла: ядро завершает её и запускает заново с теми же
+    /// правами. Остальная система всё это время работает как обычно.
+    fn watch_ai(&mut self) {
+        let Some(service) = self.ai_service else { return };
+        if matches!(self.tasks[service].state, TaskState::Dead | TaskState::Free) {
+            // Служба завершилась сама: её права уже отозваны.
+            let _ = writeln!(self.log, "[kernel] ai service is gone, the system runs without it");
+            (self.ai_service, self.events_endpoint, self.events_unread_since) = (None, None, 0);
+            return;
+        }
+        let stuck = self.events_unread_since != 0 && self.ticks - self.events_unread_since > AI_PATIENCE_TICKS;
+        // Задачу, которая прямо сейчас идёт на другом процессоре, завершит
+        // его собственный тик таймера.
+        let elsewhere = (0..self.cpus).any(|cpu| cpu != self.cpu && self.current[cpu] == service);
+        if !stuck || elsewhere {
+            return;
+        }
+        (self.ai_service, self.events_unread_since) = (None, 0);
+        let program = PROGRAMS.iter().position(|(name, _)| *name == self.tasks[service].name);
+        let rights = self.tasks[service].rights.clone();
+        // Новая служба получает права раньше, чем их теряет старая: иначе
+        // канал службы закрылся бы вместе с последним правом читать из него.
+        let restarted = match program {
+            Some(program) if self.ai_restarts < MAX_AI_RESTARTS => self.spawn(program, rights, false).is_some(),
+            _ => false,
+        };
+        self.ai_restarts += 1;
+        let outcome = if restarted { "restarted" } else { "left stopped" };
+        let _ = writeln!(self.log, "[kernel] ai service stopped answering, {}", outcome);
+        self.tasks[service].state = TaskState::Dead;
+        self.release_rights(service);
+        self.publish(EVENT_TASK_KILLED, service);
     }
 
     /// Найти право текущей задачи по номеру и проверить разрешение.
@@ -1112,6 +1170,11 @@ impl Kernel {
         if !matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::AiBus)) {
             trap.rax = DENIED;
             return;
+        }
+        if self.ai_service == Some(self.current[self.cpu]) {
+            // Служба читает шину — значит, жива. Отсчёт сторожа начинается
+            // заново, если после этого чтения события ещё остались.
+            self.events_unread_since = if self.events.len() > 1 { self.ticks.max(1) } else { 0 };
         }
         match self.events.pop_front() {
             Some(word) => {

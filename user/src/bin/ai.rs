@@ -53,6 +53,15 @@ fn serve(mut model: impl Model) -> u64 {
             }
             continue;
         }
+        if message.word == ai::STALL {
+            // Проверка сторожа: ведём себя как зависшая модель — ждём
+            // сообщения, которое никто не отправит.
+            say!("asked to stall, going silent");
+            if let Some(nowhere) = endpoint_create() {
+                receive(nowhere);
+            }
+            return 1;
+        }
         // Вопрос программы: отвечаем в канал, право на который она прислала.
         let Some(reply) = message.right else { continue };
         if message.word == ai::QUERY {

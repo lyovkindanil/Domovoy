@@ -144,6 +144,13 @@ if wait_for "domovoy: boot ok" 240; then
     monitor "sendkey q"
     wait_for "window Domovoy AI closed by its program" 20 || true
     sleep 1
+    # Сторож: служба ИИ «зависает», система работает дальше, а ядро через
+    # несколько секунд перезапускает службу.
+    type_line "stall"
+    wait_for "\[ai\] asked to stall" 20 || true
+    type_line "run hello"
+    wait_for "ai service stopped answering, restarted" 30 || true
+    sleep 2
     # Окно закрыто, его программа завершилась: память окна тоже возвращена.
     type_line "mem"
     sleep 1
@@ -221,6 +228,7 @@ expected=(
     "\[screen\] window Terminal minimized"
     "\[ai\] ready, model: built-in rules"
     "\[assistant\] ai service answered"
+    "\[kernel\] ai service stopped answering, restarted"
     "\[screen\] quick settings opened"
     "\[screen\] quick settings closed"
     "\[screen\] window Terminal resized to 986x524"
