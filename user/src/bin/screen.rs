@@ -12,6 +12,7 @@ use domovoy_user::draw::{corner, Rect, Surface};
 use domovoy_user::draw::mix;
 use domovoy_user::icon::{Icon, LARGE, SMALL};
 use domovoy_user::text::{HEADING, UI, UI_BOLD};
+use domovoy_user::ui::{self, Button, Toggle};
 use domovoy_user::*;
 
 const SCREEN: u64 = 0;
@@ -46,6 +47,8 @@ const WINDOWS: usize = 8;
 /// Меньше этого окно мышью не сделать.
 const MIN_WIDTH: i32 = 240;
 const MIN_HEIGHT: i32 = 120;
+const QUICK_WIDTH: i32 = 320;
+const QUICK_HEIGHT: i32 = 200;
 const NO_WINDOW: usize = usize::MAX;
 /// Кнопки окон на панели задач: где начинаются и какой у них шаг.
 const TASKS_LEFT: i32 = 86;
@@ -214,6 +217,8 @@ struct Desktop {
     wallpaper: Surface,
     /// Открыто ли меню «Пуск».
     menu_open: bool,
+    /// Открыта панель быстрых настроек (по щелчку на часах).
+    quick_open: bool,
     /// Кнопка выключения нажата один раз и ждёт подтверждения.
     power_armed: bool,
     /// Разница между временем по часам компьютера (секунды с 2000 года) и
@@ -333,6 +338,90 @@ impl Desktop {
         Rect::new(menu.x + menu.width - 64, menu.y + 189, 44, 44)
     }
 
+    /// Панель быстрых настроек над часами и её элементы.
+    fn quick(&self) -> Rect {
+        Rect::new(self.width() - 12 - QUICK_WIDTH, self.height() - PANEL_HEIGHT - QUICK_HEIGHT, QUICK_WIDTH, QUICK_HEIGHT)
+    }
+
+    fn quick_toggle(&self) -> Toggle {
+        let quick = self.quick();
+        Toggle::new(quick.x + quick.width - 16 - 58, quick.y + 104, self.half_day)
+    }
+
+    fn quick_button(&self) -> Button {
+        let quick = self.quick();
+        Button::text(Rect::new(quick.x + 16, quick.y + 152, quick.width - 32, 36), "All settings")
+    }
+
+    /// Часы на панели задач: щелчок по ним открывает быстрые настройки.
+    fn clock_pill(&self) -> Rect {
+        let bar = self.panel();
+        Rect::new(bar.x + bar.width - 127, bar.y + 7, 120, BUTTON)
+    }
+
+    fn toggle_quick(&mut self) {
+        self.quick_open = !self.quick_open;
+        let quick = self.quick();
+        self.compose(Rect::new(quick.x - 40, quick.y - 40, quick.width + 80, quick.height + 80).union(self.panel()));
+        say!("quick settings {}", if self.quick_open { "opened" } else { "closed" });
+    }
+
+    /// Текущее время с учётом часового пояса: секунды с начала 2000 года.
+    fn now(&self) -> Option<u64> {
+        self.clock_offset.map(|offset| (offset + time() / 100).saturating_add_signed(self.zone as i64 * 900))
+    }
+
+    /// Время так, как его просили показывать: в 24- или 12-часовом виде.
+    fn time_text(&self, now: u64) -> Line {
+        let mut text = Line::new();
+        let (hour, minute) = (now / 3600 % 24, now / 60 % 60);
+        let _ = if self.half_day {
+            let half = if hour < 12 { "AM" } else { "PM" };
+            core::fmt::write(&mut text, format_args!("{}:{:02} {}", (hour + 11) % 12 + 1, minute, half))
+        } else {
+            core::fmt::write(&mut text, format_args!("{:02}:{:02}", hour, minute))
+        };
+        text
+    }
+
+    fn draw_quick(&self) {
+        const MONTHS: [&str; 12] = [
+            "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+            "November", "December",
+        ];
+        let quick = self.quick();
+        self.shadow(quick, 150);
+        self.back.round_fill(quick.x - 1, quick.y - 1, quick.width + 2, quick.height + 2, 21, corner::ALL, EDGE);
+        self.back.round_fill(quick.x, quick.y, quick.width, quick.height, 20, corner::ALL, PANEL);
+        let mut date_line = Line::new();
+        let (sign, quarters) = if self.zone < 0 { ('-', -self.zone) } else { ('+', self.zone) };
+        match self.now() {
+            Some(now) => {
+                HEADING.draw(&self.back, quick.x + 20, quick.y + 14, TEXT, self.time_text(now).as_str());
+                let (day, month) = date(now / 86400);
+                let _ = core::fmt::write(
+                    &mut date_line,
+                    format_args!("{} {} · UTC{}{:02}:{:02}", day, MONTHS[month], sign, quarters / 4, quarters % 4 * 15),
+                );
+            }
+            None => {
+                HEADING.draw(&self.back, quick.x + 20, quick.y + 14, TEXT, "--:--");
+                let _ = core::fmt::write(&mut date_line, format_args!("The clock has not answered yet"));
+            }
+        }
+        UI.draw(&self.back, quick.x + 20, quick.y + 54, MUTED, date_line.as_str());
+        ui::card(&self.back, Rect::new(quick.x + 16, quick.y + 92, quick.width - 32, 48));
+        UI_BOLD.draw(&self.back, quick.x + 30, quick.y + 107, TEXT, "12-hour clock");
+        self.quick_toggle().draw(&self.back);
+        self.quick_button().draw(&self.back);
+    }
+
+    /// Отправить настройки оболочке, чтобы она сохранила их на диск.
+    fn save(&self) {
+        let zone = (self.zone - screen::setting::ZONE_MIN) as u64;
+        post(KEYS, screen::SAVE | (self.half_day as u64) << 8 | zone);
+    }
+
     fn toggle_menu(&mut self) {
         self.menu_open = !self.menu_open;
         self.power_armed = false;
@@ -385,6 +474,9 @@ impl Desktop {
 
         if self.menu_open {
             self.draw_menu();
+        }
+        if self.quick_open {
+            self.draw_quick();
         }
         self.draw_panel();
         self.present(area);
@@ -447,13 +539,7 @@ impl Desktop {
                     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
                 let now = (offset + seconds).saturating_add_signed(self.zone as i64 * 900);
                 let (day, month) = date(now / 86400);
-                let (hour, minute) = (now / 3600 % 24, now / 60 % 60);
-                let _ = if self.half_day {
-                    let half = if hour < 12 { "AM" } else { "PM" };
-                    core::fmt::write(&mut first, format_args!("{}:{:02} {}", (hour + 11) % 12 + 1, minute, half))
-                } else {
-                    core::fmt::write(&mut first, format_args!("{:02}:{:02}", hour, minute))
-                };
+                first = self.time_text(now);
                 let _ = core::fmt::write(&mut second, format_args!("{} {}", day, MONTHS[month]));
             }
             None => {
@@ -683,8 +769,7 @@ impl Desktop {
             return;
         }
         self.set(key, value);
-        let zone = (self.zone - screen::setting::ZONE_MIN) as u64;
-        post(KEYS, screen::SAVE | (self.half_day as u64) << 8 | zone);
+        self.save();
     }
 
     fn set(&mut self, key: u64, value: u64) {
@@ -784,6 +869,30 @@ impl Desktop {
             self.compose(self.menu());
             return;
         }
+        if self.quick_open {
+            // Быстрые настройки: переключатель меняет вид часов, кнопка
+            // открывает программу настроек, щелчок мимо закрывает панель.
+            let inside = self.quick().contains(x, y);
+            if self.quick_toggle().click(x, y) {
+                self.set(screen::setting::HALF_DAY, !self.half_day as u64);
+                self.save();
+                self.compose(self.quick());
+                return;
+            }
+            if self.quick_button().hit(x, y) {
+                say!("quick settings: opening Settings");
+                post(KEYS, screen::LAUNCH | 1);
+            } else if inside {
+                return;
+            }
+            self.toggle_quick();
+            if inside || self.clock_pill().contains(x, y) {
+                return;
+            }
+        } else if self.clock_pill().contains(x, y) && !self.menu_open {
+            self.toggle_quick();
+            return;
+        }
         if self.menu_open {
             // Любой щелчок закрывает меню; щелчок по программе её запускает.
             let chosen = (0..APPS.len()).find(|&index| self.menu_cell(index).contains(x, y));
@@ -863,6 +972,7 @@ pub fn main() -> u64 {
         back,
         wallpaper,
         menu_open: false,
+        quick_open: false,
         power_armed: false,
         clock_offset: None,
         zone: 0,
@@ -889,6 +999,9 @@ pub fn main() -> u64 {
                 // Часы на панели задач.
                 let panel = desktop.panel();
                 desktop.compose(Rect::new(panel.x + panel.width - 200, panel.y, 200, panel.height));
+                if desktop.quick_open {
+                    desktop.compose(desktop.quick());
+                }
                 timer(INBOX, 100);
             }
             continue;

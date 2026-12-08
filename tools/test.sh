@@ -154,9 +154,25 @@ if wait_for "domovoy: boot ok" 240; then
     sleep 3
     monitor "sendkey q"
     wait_for "its program is gone" 20 || true
+    # Быстрые настройки: щелчок по часам открывает панель, переключатель в
+    # ней меняет вид часов (и обратно), второй щелчок по часам закрывает.
+    # Указатель сначала уходит в правый нижний угол экрана: дальше он не идёт.
+    monitor "mouse_move 127 127" "mouse_move 127 127" "mouse_move 127 127" "mouse_move 127 127" \
+        "mouse_move 127 127" "mouse_move 127 127" "mouse_move 127 127" "mouse_move 127 127" \
+        "mouse_move 127 127" "mouse_move 127 127" "mouse_move 127 127" "mouse_move 127 127" \
+        "mouse_move -60 -40" "mouse_button 1" "mouse_button 0"
+    wait_for "quick settings opened" 20 || true
+    monitor "mouse_move -3 -123" "mouse_button 1" "mouse_button 0"
+    sleep 1
+    monitor "mouse_button 1" "mouse_button 0"
+    sleep 1
+    monitor "mouse_move 3 123" "mouse_button 1" "mouse_button 0"
+    wait_for "quick settings closed" 20 || true
     # Выключение из меню «Пуск»: первый щелчок по кнопке спрашивает, второй
     # выключает. Виртуальная машина должна завершиться сама.
-    monitor "mouse_move -76 94" "mouse_move -76 94" "mouse_button 1" "mouse_button 0"
+    monitor "mouse_move -107 0" "mouse_move -107 0" "mouse_move -107 0" "mouse_move -107 0" "mouse_move -107 0" \
+        "mouse_move -107 0" "mouse_move -107 0" "mouse_move -107 0" "mouse_move -107 0" "mouse_move -107 0" \
+        "mouse_move -107 0" "mouse_button 1" "mouse_button 0"
     sleep 1
     monitor "mouse_move 108 -20" "mouse_move 108 -20" "mouse_move 108 -20" "mouse_move 108 -20" \
         "mouse_button 1" "mouse_button 0" "mouse_button 1" "mouse_button 0"
@@ -197,6 +213,8 @@ expected=(
     "\[screen\] window Terminal resized to 1256x656"
     "\[screen\] window Terminal resized to 1186x624"
     "\[screen\] window Terminal minimized"
+    "\[screen\] quick settings opened"
+    "\[screen\] quick settings closed"
     "\[screen\] window Terminal resized to 986x524"
     "\[screen\] time zone set to UTC+01:00"
     "\[screen\] time zone set to UTC+02:00"
