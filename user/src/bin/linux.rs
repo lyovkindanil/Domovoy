@@ -11,8 +11,11 @@
 //! он может, — просить службу. Ошибка в службе не задевает ядро.
 //!
 //! Пока служба знает немногое: вывод текста, завершение, память (brk и
-//! анонимный mmap), имя системы и время. На остальное она отвечает, как
-//! Linux отвечает на неизвестный вызов.
+//! анонимный mmap), локальную память потока, имя системы, время и
+//! случайные числа — этого хватает программе на стандартной библиотеке C
+//! (glibc), собранной статически. Файлов у гостя ещё нет: на попытку
+//! открыть файл служба отвечает, что такого файла нет. На неизвестный
+//! вызов она отвечает так же, как Linux.
 #![no_std]
 #![no_main]
 
@@ -30,11 +33,25 @@ const PAGE: u64 = 4096;
 const UNKNOWN_SHOWN: u32 = 4;
 
 // Ошибки Linux: вызов возвращает их со знаком минус.
+const ENOENT: u64 = 2;
 const EBADF: u64 = 9;
 const ENOMEM: u64 = 12;
 const EFAULT: u64 = 14;
 const EINVAL: u64 = 22;
+const ENOTTY: u64 = 25;
+const ESPIPE: u64 = 29;
 const ENOSYS: u64 = 38;
+
+/// Случайное число от процессора (инструкция RDRAND), если она есть.
+fn random() -> Option<u64> {
+    if core::arch::x86_64::__cpuid(1).ecx & 1 << 30 == 0 {
+        return None;
+    }
+    let value: u64;
+    let ok: u8;
+    unsafe { core::arch::asm!("rdrand {v}", "setc {ok}", v = out(reg) value, ok = out(reg_byte) ok) };
+    (ok != 0).then_some(value)
+}
 
 fn error(code: u64) -> u64 {
     code.wrapping_neg()
@@ -88,28 +105,122 @@ impl Guest {
         }
     }
 
+    /// Вывести кусок памяти гостя; возвращает, сколько байтов выведено.
+    fn output(&mut self, address: u64, length: u64) -> Option<u64> {
+        let mut chunk = [0u8; 256];
+        let length = length.min(4096);
+        let mut done = 0;
+        while done < length {
+            let count = (length - done).min(chunk.len() as u64) as usize;
+            if !guest::read(INBOX, self.task, address + done, &mut chunk[..count]) {
+                return None;
+            }
+            self.print(&chunk[..count]);
+            done += count as u64;
+        }
+        Some(length)
+    }
+
+    /// Записать в память гостя ответ на вызов.
+    fn give(&self, address: u64, data: &[u8]) -> u64 {
+        if guest::write(INBOX, self.task, address, data) {
+            0
+        } else {
+            error(EFAULT)
+        }
+    }
+
     /// Разобрать один вызов. `None` — гость завершён, продолжать его не надо.
     fn serve(&mut self, call: &guest::Call) -> Option<u64> {
         let [first, second, third, fourth, ..] = call.arguments;
+        let standard = first <= 2;
         Some(match call.number {
             // read: читать гостю пока неоткуда; ввод пуст.
             0 if first == 0 => 0,
             // write: вывод и вывод ошибок идут в журнал системы.
-            1 if first == 1 || first == 2 => {
-                let mut chunk = [0u8; 256];
-                let length = third.min(4096);
-                let mut done = 0;
-                while done < length {
-                    let count = (length - done).min(chunk.len() as u64) as usize;
-                    if !guest::read(INBOX, self.task, second + done, &mut chunk[..count]) {
+            1 if first == 1 || first == 2 => self.output(second, third).unwrap_or(error(EFAULT)),
+            // writev: то же, но текст лежит несколькими кусками.
+            20 if first == 1 || first == 2 => {
+                let mut total = 0;
+                for index in 0..third.min(16) {
+                    let mut piece = [0u8; 16];
+                    if !guest::read(INBOX, self.task, second + index * 16, &mut piece) {
                         return Some(error(EFAULT));
                     }
-                    self.print(&chunk[..count]);
-                    done += count as u64;
+                    let (address, length) = piece.split_at(8);
+                    let (address, length) = (u64::from_le_bytes(address.try_into().ok()?), u64::from_le_bytes(length.try_into().ok()?));
+                    match self.output(address, length) {
+                        Some(done) => total += done,
+                        None => return Some(error(EFAULT)),
+                    }
                 }
-                length
+                total
             }
-            0 | 1 => error(EBADF),
+            0 | 1 | 20 => error(EBADF),
+            // close: стандартные ввод и вывод закрываются без последствий.
+            3 if standard => 0,
+            // fstat: ввод и вывод гостя — терминал, по которому идёт текст.
+            5 if standard => {
+                let mut about = [0u8; 144];
+                about[16..24].copy_from_slice(&1u64.to_le_bytes()); // число имён
+                about[24..28].copy_from_slice(&0o020620u32.to_le_bytes()); // символьное устройство
+                about[56..64].copy_from_slice(&1024u64.to_le_bytes()); // удобный размер записи
+                self.give(second, &about)
+            }
+            3 | 5 => error(EBADF),
+            // lseek: по терминалу не перемещаются.
+            8 => error(ESPIPE),
+            // ioctl: настройки терминала (TCGETS); библиотека так узнаёт,
+            // что вывод идёт человеку, и отдаёт его построчно.
+            16 if standard && second == 0x5401 => self.give(third, &[0u8; 36]),
+            16 => error(ENOTTY),
+            // Файлов у гостя пока нет: open, stat, access, openat, newfstatat, readlinkat.
+            2 | 4 | 6 | 21 | 257 | 262 | 267 => error(ENOENT),
+            // Сигналы и советы о памяти пока принимаются без действия:
+            // rt_sigaction, rt_sigprocmask, madvise, sigaltstack, set_robust_list.
+            13 | 14 | 28 | 131 | 273 => 0,
+            // mremap: расширить отображение на месте нельзя, библиотека справится сама.
+            25 => error(ENOMEM),
+            // getuid, getgid, geteuid, getegid: один обычный пользователь.
+            102 | 104 | 107 | 108 => 1000,
+            // arch_prctl: гость сообщает, где его локальная память потока.
+            158 if first == 0x1002 => {
+                if guest::thread_area(INBOX, self.task, second) {
+                    0
+                } else {
+                    error(EINVAL)
+                }
+            }
+            158 => error(EINVAL),
+            // gettid, set_tid_address: поток у гостя один, его номер — номер задачи.
+            186 | 218 => self.task,
+            // time: секунды с запуска системы.
+            201 => time() / 100,
+            // prlimit64: пределы гостя; спрашивают обычно о размере стека.
+            302 => {
+                let mut limits = [0xFFu8; 16];
+                limits[..8].copy_from_slice(&(96u64 << 10).to_le_bytes());
+                match (third, fourth) {
+                    (0, 0) => 0,
+                    (0, old) => self.give(old, &limits),
+                    _ => error(EINVAL),
+                }
+            }
+            // getrandom: случайные байты от процессора.
+            318 => {
+                let length = second.min(256);
+                let mut bytes = [0u8; 256];
+                for chunk in bytes[..length as usize].chunks_mut(8) {
+                    let Some(value) = random() else { return Some(error(ENOSYS)) };
+                    chunk.copy_from_slice(&value.to_le_bytes()[..chunk.len()]);
+                }
+                match self.give(first, &bytes[..length as usize]) {
+                    0 => length,
+                    failed => failed,
+                }
+            }
+            // rseq: необязательное ускорение, библиотека обходится без него.
+            334 => error(ENOSYS),
             // mmap: только новая чистая память, не файл и не заданный адрес.
             9 => {
                 const FIXED: u64 = 0x10;

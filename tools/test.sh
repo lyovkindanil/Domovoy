@@ -232,6 +232,8 @@ if wait_for "domovoy: boot ok" 240; then
     # разбирает служба linux. Под вторым именем она лезет в чужую память.
     type_line "linux lhello"
     wait_for "task 'lhello' exited with code 7" 40 || true
+    type_line "linux lclib"
+    wait_for "task 'lclib' exited with code 0" 60 || true
     type_line "linux lhellox"
     wait_for "\[linux\] lhellox was stopped by the system" 40 || true
     type_line "ping 10.0.2.2"
@@ -564,6 +566,12 @@ expected=(
     "\[linux\] lhello: memory: heap sum 1578586, fresh map zero bytes 65536"
     "\[linux\] lhello: unknown call refused politely"
     "\[kernel\] task 'lhello' exited with code 7"
+    "\[linux\] lclib: Hello from C with libc on Linux, started as lclib"
+    "\[linux\] lclib: malloc works, sum of a megabyte of threes is 3145728"
+    "\[linux\] lclib: one third is 0.333333, thread counter is 42"
+    "\[linux\] lclib: sorted by length: a is work compatibility"
+    "\[linux\] lclib: no files yet: No such file or directory"
+    "\[kernel\] task 'lclib' exited with code 0"
     "\[linux\] lhellox: now touching memory that is not mine"
     "\[kernel\] task 'lhellox' killed: "
     "\[linux\] lhellox was stopped by the system"

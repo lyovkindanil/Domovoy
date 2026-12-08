@@ -98,6 +98,7 @@ const SYS_GUEST_STATE: u64 = 39;
 const SYS_GUEST_COPY: u64 = 40;
 const SYS_GUEST_RESUME: u64 = 41;
 const SYS_GUEST_MAP: u64 = 42;
+const SYS_GUEST_THREAD_AREA: u64 = 43;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -373,6 +374,11 @@ pub mod guest {
     /// Завершить гостя с кодом.
     pub fn end(inbox: u64, task: u64, code: u64) -> bool {
         syscall(SYS_GUEST_RESUME, inbox, task, code, 1).0 == 0
+    }
+
+    /// Запомнить адрес локальной памяти потока гостя (база регистра FS).
+    pub fn thread_area(inbox: u64, task: u64, address: u64) -> bool {
+        syscall(SYS_GUEST_THREAD_AREA, inbox, task, address, 0).0 == 0
     }
 
     /// Выдать гостю `pages` страниц памяти с адреса `address`.
@@ -1193,7 +1199,7 @@ pub mod net {
 /// памяти, данные — с байта `DATA`.
 pub mod files {
     /// Размер общей памяти клиента и службы, в страницах и байтах.
-    pub const BUFFER_PAGES: u64 = 64;
+    pub const BUFFER_PAGES: u64 = 256;
     pub const BUFFER_BYTES: usize = BUFFER_PAGES as usize * 4096;
     pub const DATA: usize = 64;
     pub const ARGUMENT: u64 = (1 << 56) - 1;

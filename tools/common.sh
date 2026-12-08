@@ -47,6 +47,12 @@ make_disk() {
         gcc -O2 -static-pie -nostdlib -ffreestanding -fno-stack-protector -Wl,-z,max-page-size=0x1000 \
             -o "$BUILD/linux/lhello" "$ROOT/tools/linux/hello.c"
         linux="lhello=$BUILD/linux/lhello lhellox=$BUILD/linux/lhello"
+        # Вторая программа — на стандартной библиотеке C, собранная статически.
+        if gcc -O2 -static-pie -s -o "$BUILD/linux/lclib" "$ROOT/tools/linux/libc.c" 2>/dev/null; then
+            linux="$linux lclib=$BUILD/linux/lclib"
+        else
+            echo "Нет статической библиотеки C: вторая программа Linux на диск не попадёт." >&2
+        fi
     else
         echo "Нет gcc для Linux x86_64: проверочная программа Linux на диск не попадёт." >&2
     fi

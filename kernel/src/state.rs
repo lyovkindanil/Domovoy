@@ -74,6 +74,9 @@ const SYSCALL_GUEST_STATE: u64 = 39;
 const SYSCALL_GUEST_COPY: u64 = 40;
 const SYSCALL_GUEST_RESUME: u64 = 41;
 const SYSCALL_GUEST_MAP: u64 = 42;
+const SYSCALL_GUEST_THREAD_AREA: u64 = 43;
+/// Регистр процессора с адресом локальной памяти потока (база FS).
+const MSR_FS_BASE: u32 = 0xC000_0100;
 /// Сообщения ядра надзирателю гостевых задач. Как и уведомления, они больше
 /// `NOTE`, поэтому программы подделать их не могут.
 const GUEST_WORD: u64 = NOTE | 1 << 31;
@@ -287,6 +290,9 @@ struct Task {
     guest: Option<(usize, u32)>,
     /// Сколько страниц памяти надзиратель выдал гостю.
     guest_pages: u64,
+    /// Адрес локальной памяти потока: программы Linux держат его в базе
+    /// регистра FS. У программ Domovoy он нулевой.
+    thread_area: u64,
 }
 
 /// Участок общей памяти.
@@ -390,6 +396,7 @@ pub fn init(log: Log) {
         mapped: Vec::new(),
         guest: None,
         guest_pages: 0,
+        thread_area: 0,
     };
     let mut tasks = Vec::new();
     tasks.push(idle);
@@ -483,6 +490,7 @@ impl Kernel {
             mapped: Vec::new(),
             guest: None,
             guest_pages: 0,
+            thread_area: 0,
         });
         self.current[self.cpus] = self.cpus;
         self.cpus += 1;
@@ -516,7 +524,7 @@ impl Kernel {
         }
         let address_space = unsafe { paging::new_user_space(self.kernel_address_space)? };
         let loaded = unsafe {
-            loader::load(address_space, image).filter(|_| {
+            loader::load(address_space, image, guest.is_none()).filter(|_| {
                 (0..USER_STACK_PAGES).all(|page| {
                     paging::ensure_user_page(address_space, USER_STACK_ADDRESS + page * FRAME_SIZE, true, false).is_some()
                 })
@@ -526,21 +534,33 @@ impl Kernel {
         // Обычная программа стартует как после команды call: стек выровнен
         // на 16 байт минус адрес возврата.
         let mut stack_pointer = stack_top - 8;
-        let loaded = loaded.filter(|_| {
+        let loaded = loaded.filter(|loaded| {
             if guest.is_none() {
                 return true;
             }
             // Стек программы Linux: число аргументов, их адреса, пустое
-            // окружение и вспомогательный список (размер страницы и 16
-            // случайных байтов). Сами строки лежат выше.
+            // окружение и вспомогательный список — пары «что, значение»:
+            // где заголовки программы, размер страницы, точка входа, 16
+            // случайных байтов, имя. Сами строки лежат выше.
             let (name_at, random_at) = (stack_top - 32, stack_top - 64);
             let mut random = [0u8; 16];
             for (index, byte) in random.iter_mut().enumerate() {
                 let mixed = (crate::arch::read_tsc() ^ self.ticks.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 *byte = (mixed >> (8 * (index % 8))) as u8 ^ (mixed >> 56) as u8;
             }
-            let words = [1, name_at, 0, 0, 6, FRAME_SIZE, 25, random_at, 0, 0];
-            let mut vector = [0u8; 80];
+            let words = [
+                1, name_at, 0, 0,
+                3, loaded.headers,
+                4, loaded.header_size,
+                5, loaded.header_count,
+                6, FRAME_SIZE,
+                9, loaded.entry,
+                23, 0,
+                25, random_at,
+                31, name_at,
+                0, 0,
+            ];
+            let mut vector = [0u8; 176];
             for (place, word) in vector.chunks_exact_mut(8).zip(words) {
                 place.copy_from_slice(&word.to_le_bytes());
             }
@@ -556,7 +576,7 @@ impl Kernel {
             let stack = phys_to_virt(frames().allocate_contiguous(KERNEL_STACK_FRAMES)?);
             Some(stack + KERNEL_STACK_FRAMES * FRAME_SIZE)
         });
-        let (Some(entry), Some(kernel_stack_top)) = (loaded, stack) else {
+        let (Some(entry), Some(kernel_stack_top)) = (loaded.map(|loaded| loaded.entry), stack) else {
             // Не получилось: возвращаем всё, что успели занять.
             unsafe { paging::free_user_space(address_space) };
             self.free_stacks.extend(stack);
@@ -591,6 +611,7 @@ impl Kernel {
             mapped: Vec::new(),
             guest,
             guest_pages: 0,
+            thread_area: 0,
         };
         let id = match slot {
             Some(slot) => {
@@ -670,6 +691,8 @@ impl Kernel {
         if arch::read_cr3() != task.address_space {
             unsafe { arch::write_cr3(task.address_space) };
         }
+        // У каждой задачи своя локальная память потока.
+        unsafe { arch::write_msr(MSR_FS_BASE, task.thread_area) };
         if next >= self.cpus {
             self.runs_on_cpu[self.cpu] += 1;
         }
@@ -964,6 +987,17 @@ impl Kernel {
             SYSCALL_GUEST_COPY => self.syscall_guest_copy(trap),
             SYSCALL_GUEST_RESUME => self.syscall_guest_resume(trap),
             SYSCALL_GUEST_MAP => self.syscall_guest_map(trap),
+            SYSCALL_GUEST_THREAD_AREA => {
+                // Гость сообщил, где его локальная память потока: процессор
+                // будет знать этот адрес, пока гость выполняется.
+                match self.guest(trap.rdi, trap.rsi).filter(|_| trap.rdx < paging::USER_END) {
+                    Some(guest) => {
+                        self.tasks[guest].thread_area = trap.rdx;
+                        trap.rax = 0;
+                    }
+                    None => trap.rax = DENIED,
+                }
+            }
             SYSCALL_LOG_READ => self.syscall_log_read(trap),
             SYSCALL_TIME => {
                 trap.rax = 0;

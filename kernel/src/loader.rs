@@ -36,12 +36,23 @@ fn u64_at(image: &[u8], offset: usize) -> Option<u64> {
     bytes(image, offset).map(u64::from_le_bytes)
 }
 
-/// Загрузить программу в адресное пространство. Возвращает адрес точки входа.
-/// Любая несообразность в файле — отказ: файл считается недоверенным.
+/// Что загрузчик узнал о программе: точка входа и где в её памяти лежит
+/// таблица заголовков (программы Linux читают её при старте).
+pub struct Loaded {
+    pub entry: u64,
+    pub headers: u64,
+    pub header_size: u64,
+    pub header_count: u64,
+}
+
+/// Загрузить программу в адресное пространство. Любая несообразность в
+/// файле — отказ: файл считается недоверенным. Ссылки, зависящие от адреса,
+/// загрузчик исправляет сам, если `relocate`; программы Linux делают это
+/// сами при старте, и им он только раскладывает файл по памяти.
 ///
 /// # Safety
 /// `address_space` создан `paging::new_user_space`.
-pub unsafe fn load(address_space: u64, image: &[u8]) -> Option<u64> {
+pub unsafe fn load(address_space: u64, image: &[u8], relocate: bool) -> Option<Loaded> {
     let is_elf64 = image.get(0..4)? == b"\x7FELF" && *image.get(4)? == 2 && *image.get(5)? == 1;
     if !is_elf64 || u16_at(image, 16)? != ET_DYN || u16_at(image, 18)? != 62 {
         return None;
@@ -83,7 +94,7 @@ pub unsafe fn load(address_space: u64, image: &[u8]) -> Option<u64> {
     }
 
     // Исправляем ссылки, зависящие от адреса размещения.
-    if let Some((offset, size)) = dynamic {
+    if let Some((offset, size)) = dynamic.filter(|_| relocate) {
         let (mut table, mut table_size) = (None, 0u64);
         for item in (0..size / 16).map(|index| offset + index * 16) {
             match u64_at(image, item)? {
@@ -109,5 +120,10 @@ pub unsafe fn load(address_space: u64, image: &[u8]) -> Option<u64> {
         }
     }
 
-    Some(USER_BASE + entry)
+    Some(Loaded {
+        entry: USER_BASE + entry,
+        headers: USER_BASE + header_offset as u64,
+        header_size: header_size as u64,
+        header_count: header_count as u64,
+    })
 }
