@@ -7,6 +7,38 @@ build_kernel --features qemu-exit
 LOG="$BUILD/serial.log"
 rm -f "$LOG"
 
+# Узел, с которым система поговорит по UDP и TCP: отвечает на датаграмму её
+# же текстом и отдаёт по TCP ответ, который не помещается в один отрезок.
+NET_PORT_FILE="$BUILD/net-port"
+rm -f "$NET_PORT_FILE"
+python3 - "$NET_PORT_FILE" <<'PYTHON' &
+import socket, sys, threading
+tcp = socket.socket()
+tcp.bind(("127.0.0.1", 0))
+tcp.listen()
+port = tcp.getsockname()[1]
+udp = socket.socket(type=socket.SOCK_DGRAM)
+udp.bind(("127.0.0.1", port))
+open(sys.argv[1], "w").write(str(port))
+def datagrams():
+    while True:
+        data, sender = udp.recvfrom(2048)
+        udp.sendto(b"echo " + data, sender)
+threading.Thread(target=datagrams, daemon=True).start()
+while True:
+    link, _ = tcp.accept()
+    link.recv(2048)
+    link.sendall(b"HTTP/1.0 200 OK\r\n\r\n" + b"domovoy tcp works\n" * 195 + b"\n")
+    link.close()
+PYTHON
+SERVER=$!
+trap 'kill "$SERVER" 2>/dev/null' EXIT
+for _ in $(seq 50); do
+    [ -s "$NET_PORT_FILE" ] && break
+    sleep 0.1
+done
+NET_PORT="$(cat "$NET_PORT_FILE")"
+
 MONITOR="$BUILD/monitor.sock"
 rm -f "$MONITOR"
 qemu-system-x86_64 "${QEMU_ARGS[@]}" \
@@ -118,6 +150,12 @@ if wait_for "domovoy: boot ok" 240; then
     # Окно закрыто: клавиши снова идут оболочке.
     type_line "help"
     wait_for "\[shell\] commands: help" 20 || true
+    # UDP и TCP: на этой машине отвечает маленький сервер (для системы в
+    # виртуальной машине он виден по адресу шлюза 10.0.2.2).
+    type_line "udp 10.0.2.2 $NET_PORT hello"
+    wait_for "\[shell\] udp answer" 20 || true
+    type_line "fetch 10.0.2.2 $NET_PORT"
+    wait_for "\[shell\] tcp answer" 30 || true
     # Настройки: программа из готовых элементов интерфейса. Часовой пояс
     # меняется клавишей и кнопкой, вид часов — переключателем; клавиша q
     # закрывает окно.
@@ -226,6 +264,8 @@ expected=(
     "\[screen\] window Terminal resized to 1256x656"
     "\[screen\] window Terminal resized to 1186x624"
     "\[screen\] window Terminal minimized"
+    "\[shell\] udp answer, 10 bytes: echo hello"
+    "\[shell\] tcp answer, 3530 bytes: HTTP/1.0 200 OK"
     "\[ai\] ready, model: built-in rules"
     "\[assistant\] ai service answered"
     "\[kernel\] ai service stopped answering, restarted"

@@ -98,6 +98,8 @@ pub fn main() -> u64 {
     // Каналы сетевой службы заводим заранее: оболочка получит их в любом случае.
     let (Some(net_inbox), Some(net_replies)) = (endpoint_create(), endpoint_create()) else { return 1 };
     const VIRTIO_PORTS: u64 = 64;
+    // Общая память оболочки и сетевой службы: в ней ходят данные UDP и TCP.
+    let net_buffer = memory_create(1);
     while let Some(device) = receive(found) {
         if device == 0 {
             break;
@@ -110,6 +112,7 @@ pub fn main() -> u64 {
                 device_interrupt(DEVICES, device >> 48 & 0xFF),
                 derive(net_inbox, rights::RECEIVE),
                 derive(net_replies, rights::SEND),
+                net_buffer,
             ];
             if rights.iter().any(|right| right.is_none()) {
                 return 1;
@@ -149,6 +152,7 @@ pub fn main() -> u64 {
                         windows,
                         derive_badged(screen_inbox, rights::SEND, screen::BADGE_SETTINGS).unwrap_or(NONE),
                         derive(ai_requests, rights::SEND).unwrap_or(NONE),
+                        net_buffer.unwrap_or(NONE),
                     ],
                 )
                 .is_some();

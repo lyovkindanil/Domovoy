@@ -19,6 +19,8 @@ const MEMORY: u64 = 1;
 const INTERRUPT: u64 = 2;
 const INBOX: u64 = 3;
 const REPLIES: u64 = 4;
+/// Общая память с клиентом: данные UDP и TCP.
+const SHARED: u64 = 5;
 
 // Регистры устройства virtio (вариант с портами), считая от начала его портов.
 const GUEST_FEATURES: u64 = 0x04;
@@ -47,6 +49,71 @@ const TYPE_IPV4: [u8; 2] = [0x08, 0x00];
 const PING_IDENTIFIER: [u8; 2] = [0xD0, 0xD0];
 /// Сколько ждать ответа на ping, в тиках по 10 мс.
 const PING_TIMEOUT: u64 = 200;
+
+const PROTOCOL_TCP: u8 = 6;
+const PROTOCOL_UDP: u8 = 17;
+const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
+const PUSH: u8 = 0x08;
+const ACK: u8 = 0x10;
+/// Сколько данных мы готовы принять, не подтвердив прежние.
+const WINDOW: u16 = 8192;
+/// Через сколько тиков повторяем неподтверждённое, сколько раз, и сколько
+/// всего ждём ответа узла.
+const RETRY_TICKS: u64 = 50;
+const MAX_RETRIES: u32 = 6;
+const UDP_TIMEOUT: u64 = 200;
+const TCP_TIMEOUT: u64 = 1000;
+
+/// Пакет IPv4, который сейчас собирается для отправки, и данные клиента,
+/// которые уходят по TCP (их, возможно, придётся отправить повторно).
+static mut PACKET: [u8; 1500] = [0; 1500];
+static mut REQUEST: [u8; 256] = [0; 256];
+
+/// Сумма для контрольной суммы интернет-протоколов по нескольким кускам;
+/// нечётной длины может быть только последний.
+fn checksum_of(parts: &[&[u8]]) -> [u8; 2] {
+    let mut sum = 0u32;
+    for part in parts {
+        for pair in part.chunks(2) {
+            sum += u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]) as u32;
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    (!(sum as u16)).to_be_bytes()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TcpState {
+    /// Отправили просьбу о соединении, ждём согласия.
+    Opening,
+    /// Соединение открыто: наши данные ушли, принимаем ответ.
+    Open,
+}
+
+/// Обмен данными с узлом по просьбе клиента. Одновременно идёт один.
+#[derive(Clone, Copy)]
+struct Exchange {
+    tcp: bool,
+    target: [u8; 4],
+    port: u16,
+    local_port: u16,
+    deadline: u64,
+    /// Сколько байт ответа уже лежит в общей памяти.
+    received: usize,
+    // Дальше — только для TCP.
+    state: TcpState,
+    /// Наш начальный номер в потоке и следующий номер, которого ждём от узла.
+    first_sequence: u32,
+    expected: u32,
+    request_length: usize,
+    request_confirmed: bool,
+    retry_at: u64,
+    retries: u32,
+}
 
 #[repr(C)]
 struct Descriptor {
@@ -158,6 +225,8 @@ struct Network {
     mac: [u8; 6],
     gateway_mac: Option<[u8; 6]>,
     ping: Option<Ping>,
+    exchange: Option<Exchange>,
+    shared: &'static mut [u8],
     sequence: u16,
     answered_pings: u64,
 }
@@ -242,9 +311,213 @@ impl Network {
         }
     }
 
+    /// Отправить пакет IPv4 через шлюз: заголовок и содержимое из кусков.
+    fn send_ip(&mut self, protocol: u8, to: [u8; 4], parts: &[&[u8]]) {
+        let Some(gateway) = self.gateway_mac else { return };
+        let packet = unsafe { &mut *(&raw mut PACKET) };
+        let mut length = 20;
+        for part in parts {
+            packet[length..length + part.len()].copy_from_slice(part);
+            length += part.len();
+        }
+        packet[..20].fill(0);
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+        packet[6] = 0x40; // не дробить
+        packet[8] = 64;
+        packet[9] = protocol;
+        packet[12..16].copy_from_slice(&OUR_ADDRESS);
+        packet[16..20].copy_from_slice(&to);
+        let sum = checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&sum);
+        self.send_frame(gateway, TYPE_IPV4, &packet[..length]);
+    }
+
+    /// Отправить отрезок TCP текущего обмена.
+    fn send_tcp(&mut self, flags: u8, data: &[u8]) {
+        let Some(exchange) = self.exchange else { return };
+        // Просьба о соединении занимает один номер в потоке, данные идут за ней.
+        let sent = if flags & SYN != 0 { 0 } else { 1 + if data.is_empty() { exchange.request_length as u32 } else { 0 } };
+        let sequence = exchange.first_sequence.wrapping_add(sent);
+        let size = if flags & SYN != 0 { 24 } else { 20 };
+        let mut header = [0u8; 24];
+        header[..2].copy_from_slice(&exchange.local_port.to_be_bytes());
+        header[2..4].copy_from_slice(&exchange.port.to_be_bytes());
+        header[4..8].copy_from_slice(&sequence.to_be_bytes());
+        header[8..12].copy_from_slice(&exchange.expected.to_be_bytes());
+        header[12] = (size as u8 / 4) << 4;
+        header[13] = flags;
+        header[14..16].copy_from_slice(&WINDOW.to_be_bytes());
+        // При открытии сообщаем наибольший размер отрезка, который примем.
+        header[20..24].copy_from_slice(&[2, 4, 0x05, 0xB4]);
+        let length = ((size + data.len()) as u16).to_be_bytes();
+        let pseudo = [
+            OUR_ADDRESS[0], OUR_ADDRESS[1], OUR_ADDRESS[2], OUR_ADDRESS[3],
+            exchange.target[0], exchange.target[1], exchange.target[2], exchange.target[3],
+            0, PROTOCOL_TCP, length[0], length[1],
+        ];
+        let sum = checksum_of(&[&pseudo, &header[..size], data]);
+        header[16..18].copy_from_slice(&sum);
+        self.send_ip(PROTOCOL_TCP, exchange.target, &[&header[..size], data]);
+    }
+
+    /// Отправить (или повторить) данные клиента по открытому соединению.
+    fn send_request(&mut self) {
+        let Some(exchange) = self.exchange else { return };
+        let request = unsafe { &*(&raw const REQUEST) };
+        self.send_tcp(ACK | PUSH, &request[..exchange.request_length]);
+    }
+
+    /// Клиент просит обменяться данными с узлом.
+    fn start_exchange(&mut self, tcp: bool, word: u64) {
+        let length = (word >> 48 & 0xFF) as usize;
+        if self.exchange.is_some() || self.gateway_mac.is_none() {
+            send(REPLIES, net::FAILED);
+            return;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let now = time();
+        self.exchange = Some(Exchange {
+            tcp,
+            target: (word as u32).to_be_bytes(),
+            port: (word >> 32) as u16,
+            local_port: 49152 + self.sequence % 1000,
+            deadline: now + if tcp { TCP_TIMEOUT } else { UDP_TIMEOUT },
+            received: 0,
+            state: TcpState::Opening,
+            first_sequence: (now as u32).wrapping_mul(64021).wrapping_add(self.sequence as u32),
+            expected: 0,
+            request_length: length,
+            request_confirmed: false,
+            retry_at: now + RETRY_TICKS,
+            retries: 0,
+        });
+        let request = unsafe { &mut *(&raw mut REQUEST) };
+        request[..length].copy_from_slice(&self.shared[..length]);
+        timer(INBOX, RETRY_TICKS);
+        if tcp {
+            self.send_tcp(SYN, &[]);
+        } else {
+            let Some(exchange) = self.exchange else { return };
+            let mut header = [0u8; 8];
+            header[..2].copy_from_slice(&exchange.local_port.to_be_bytes());
+            header[2..4].copy_from_slice(&exchange.port.to_be_bytes());
+            header[4..6].copy_from_slice(&((8 + length) as u16).to_be_bytes());
+            // Контрольная сумма UDP в IPv4 необязательна: ноль значит «нет».
+            self.send_ip(PROTOCOL_UDP, exchange.target, &[&header, &request[..length]]);
+        }
+    }
+
+    /// Обмен закончен: клиент получает длину ответа или отказ.
+    fn finish_exchange(&mut self, succeeded: bool) {
+        let Some(exchange) = self.exchange.take() else { return };
+        if self.ping.is_none() {
+            timer(INBOX, 0);
+        }
+        send(REPLIES, if succeeded { exchange.received as u64 } else { net::FAILED });
+    }
+
+    /// Положить пришедшие данные в общую память; лишнее отбрасывается.
+    fn keep(&mut self, data: &[u8]) {
+        let Some(exchange) = self.exchange.as_mut() else { return };
+        let room = self.shared.len() - exchange.received;
+        let kept = data.len().min(room);
+        self.shared[exchange.received..exchange.received + kept].copy_from_slice(&data[..kept]);
+        exchange.received += kept;
+    }
+
+    fn handle_udp(&mut self, from: [u8; 4], datagram: &[u8]) {
+        let Some(exchange) = self.exchange else { return };
+        let ours = !exchange.tcp && from == exchange.target && datagram[2..4] == exchange.local_port.to_be_bytes();
+        if ours {
+            self.keep(&datagram[8..]);
+            self.finish_exchange(true);
+        }
+    }
+
+    fn handle_tcp(&mut self, from: [u8; 4], segment: &[u8]) {
+        let Some(exchange) = self.exchange else { return };
+        let offset = if segment.len() >= 20 { (segment[12] >> 4) as usize * 4 } else { 0 };
+        let ours = exchange.tcp
+            && from == exchange.target
+            && (20..=segment.len()).contains(&offset)
+            && segment[..2] == exchange.port.to_be_bytes()
+            && segment[2..4] == exchange.local_port.to_be_bytes();
+        if !ours {
+            return;
+        }
+        let number = |at: usize| u32::from_be_bytes([segment[at], segment[at + 1], segment[at + 2], segment[at + 3]]);
+        let (sequence, confirmed, flags, data) = (number(4), number(8), segment[13], &segment[offset..]);
+        if flags & RST != 0 {
+            // Узел оборвал соединение: отдаём то, что успели принять.
+            self.finish_exchange(exchange.received > 0);
+            return;
+        }
+        if exchange.state == TcpState::Opening {
+            if flags & (SYN | ACK) == SYN | ACK && confirmed == exchange.first_sequence.wrapping_add(1) {
+                if let Some(exchange) = self.exchange.as_mut() {
+                    exchange.state = TcpState::Open;
+                    exchange.expected = sequence.wrapping_add(1);
+                    exchange.retries = 0;
+                    exchange.retry_at = time() + RETRY_TICKS;
+                }
+                self.send_request();
+            }
+            return;
+        }
+        let all_sent = exchange.first_sequence.wrapping_add(1 + exchange.request_length as u32);
+        let in_order = sequence == exchange.expected;
+        if let Some(exchange) = self.exchange.as_mut() {
+            exchange.request_confirmed |= flags & ACK != 0 && confirmed == all_sent;
+            if in_order {
+                exchange.expected = sequence.wrapping_add(data.len() as u32 + (flags & FIN != 0) as u32);
+            }
+        }
+        if in_order {
+            self.keep(data);
+        }
+        if in_order && flags & FIN != 0 {
+            // Узел всё передал и закрывает соединение: закрываем и мы.
+            self.send_tcp(FIN | ACK, &[]);
+            self.finish_exchange(true);
+        } else if !data.is_empty() || flags & FIN != 0 {
+            // Подтверждаем принятое; на отрезок не по порядку повторяем
+            // прежнее подтверждение, чтобы узел прислал пропущенное.
+            self.send_tcp(ACK, &[]);
+        }
+    }
+
+    /// Тик таймера: повторяем неподтверждённое и следим за сроками.
+    fn on_timer(&mut self) {
+        if self.ping.as_ref().is_some_and(|ping| time() >= ping.deadline) {
+            self.finish_ping(false);
+        }
+        let Some(exchange) = self.exchange else { return };
+        let now = time();
+        if now >= exchange.deadline || exchange.retries > MAX_RETRIES {
+            if exchange.tcp && exchange.state == TcpState::Open {
+                self.send_tcp(RST | ACK, &[]);
+            }
+            // Узел, который не закрыл соединение сам, всё же мог ответить.
+            self.finish_exchange(exchange.received > 0);
+            return;
+        }
+        if exchange.tcp && now >= exchange.retry_at && !exchange.request_confirmed {
+            if let Some(exchange) = self.exchange.as_mut() {
+                exchange.retries += 1;
+                exchange.retry_at = now + RETRY_TICKS;
+            }
+            match exchange.state {
+                TcpState::Opening => self.send_tcp(SYN, &[]),
+                TcpState::Open => self.send_request(),
+            }
+        }
+        timer(INBOX, RETRY_TICKS / 2);
+    }
+
     fn finish_ping(&mut self, answered: bool) {
         let Some(ping) = self.ping.take() else { return };
-        timer(INBOX, 0);
+        timer(INBOX, if self.exchange.is_some() { RETRY_TICKS / 2 } else { 0 });
         let [a, b, c, d] = ping.target;
         if ping.for_client {
             send(REPLIES, if answered { time() - ping.started } else { net::FAILED });
@@ -274,10 +547,17 @@ impl Network {
         } else if frame[12..14] == TYPE_IPV4 && packet[0] >> 4 == 4 {
             let header = (packet[0] & 0xF) as usize * 4;
             let total = (u16::from_be_bytes([packet[2], packet[3]]) as usize).min(packet.len());
-            if packet[9] != 1 || packet[16..20] != OUR_ADDRESS || header < 20 || total < header + 8 {
+            if packet[16..20] != OUR_ADDRESS || header < 20 || total < header + 8 {
                 return;
             }
             let message = &packet[header..total];
+            let from: [u8; 4] = packet[12..16].try_into().unwrap_or([0; 4]);
+            match packet[9] {
+                PROTOCOL_TCP => return self.handle_tcp(from, message),
+                PROTOCOL_UDP => return self.handle_udp(from, message),
+                1 => {}
+                _ => return,
+            }
             match message[0] {
                 // Нас спрашивают — отвечаем тем же содержимым.
                 8 => {
@@ -316,6 +596,7 @@ pub fn main() -> u64 {
     else {
         return 1;
     };
+    let Some(shared) = memory_map(SHARED) else { return 1 };
     let mut mac = [0u8; 6];
     for (index, byte) in mac.iter_mut().enumerate() {
         *byte = register_read(MAC_ADDRESS + index as u64, 1) as u8;
@@ -328,6 +609,8 @@ pub fn main() -> u64 {
         mac,
         gateway_mac: None,
         ping: None,
+        exchange: None,
+        shared: unsafe { core::slice::from_raw_parts_mut(shared, net::BUFFER_BYTES) },
         sequence: 0,
         answered_pings: 0,
     };
@@ -367,8 +650,8 @@ pub fn main() -> u64 {
                 }
                 interrupt_done(INTERRUPT);
             }
-            if word & note::TIMER != 0 && network.ping.as_ref().is_some_and(|ping| time() >= ping.deadline) {
-                network.finish_ping(false);
+            if word & note::TIMER != 0 {
+                network.on_timer();
             }
         } else if word >> 56 == net::PING {
             if network.ping.is_some() {
@@ -376,6 +659,8 @@ pub fn main() -> u64 {
             } else {
                 network.start_ping((word as u32).to_be_bytes(), true);
             }
+        } else if word >> 56 == net::UDP || word >> 56 == net::TCP {
+            network.start_exchange(word >> 56 == net::TCP, word);
         }
     }
     0

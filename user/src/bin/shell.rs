@@ -24,6 +24,8 @@ const SETTINGS: u64 = 7;
 /// вместе с правом на окна.
 const AI: u64 = 8;
 const AI_PROGRAM: &str = "assistant";
+/// Общая память с сетевой службой: данные UDP и TCP.
+const NET_BUFFER: u64 = 9;
 /// Файл с настройками и программа, которой разрешено их менять.
 const SETTINGS_FILE: &str = "settings.dat";
 const SETTINGS_PROGRAM: &str = "settings";
@@ -32,6 +34,8 @@ const NAME: usize = 48;
 
 struct Shell {
     shared: &'static mut [u8],
+    /// Общая память с сетевой службой, если сеть есть.
+    net_shared: Option<&'static mut [u8]>,
     /// Собственный канал оболочки: по нему она ждёт по таймеру.
     ticks: u64,
 }
@@ -163,20 +167,49 @@ impl Shell {
     }
 
     /// Проверить связь с узлом по адресу вида 10.0.2.2.
-    fn ping(&mut self, text: &str) {
+    /// Разобрать адрес вида 10.0.2.2.
+    fn address(text: &str) -> Option<u64> {
         let mut address = 0u64;
         let mut parts = 0;
         for part in text.split('.') {
-            match part.parse::<u8>() {
-                Ok(byte) => address = address << 8 | byte as u64,
-                Err(_) => parts = 9,
-            }
+            address = address << 8 | part.parse::<u8>().ok()? as u64;
             parts += 1;
         }
-        if parts != 4 {
-            say!("usage: ping A.B.C.D");
+        (parts == 4).then_some(address)
+    }
+
+    /// Обмен данными с узлом по UDP или TCP: отправляем `data`, показываем
+    /// начало ответа.
+    fn exchange(&mut self, kind: u64, arguments: &str, data: &[u8]) {
+        let mut parts = arguments.splitn(2, ' ');
+        let target = parts.next().and_then(Self::address).zip(parts.next().and_then(|port| port.trim().parse::<u16>().ok()));
+        let (Some((address, port)), Some(shared)) = (target, self.net_shared.as_deref_mut()) else {
+            say!("usage: udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT");
+            return;
+        };
+        let length = data.len().min(255);
+        shared[..length].copy_from_slice(&data[..length]);
+        if !send(NET, kind << 56 | (length as u64) << 48 | (port as u64) << 32 | address) {
+            say!("no network service");
             return;
         }
+        let name = if kind == net::UDP { "udp" } else { "tcp" };
+        match receive(NET_REPLIES) {
+            Some(received) if received != net::FAILED => {
+                let answer = &shared[..(received as usize).min(net::BUFFER_BYTES)];
+                let line = answer.split(|&byte| byte == b'\r' || byte == b'\n').next().unwrap_or(&[]);
+                let shown = core::str::from_utf8(&line[..line.len().min(60)]).unwrap_or("not text");
+                say!("{} answer, {} bytes: {}", name, received, shown);
+            }
+            _ => say!("{} exchange failed", name),
+        }
+    }
+
+    fn ping(&mut self, text: &str) {
+        let Some(address) = Self::address(text) else {
+            say!("usage: ping A.B.C.D");
+            return;
+        };
         if !send(NET, net::PING << 56 | address) {
             say!("no network service");
             return;
@@ -192,7 +225,7 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
@@ -202,6 +235,14 @@ impl Shell {
             "run" => self.run(rest, NONE),
             "open" => self.run(rest, Self::windows_for(rest)),
             "ping" => self.ping(rest),
+            "udp" => {
+                let (target, text) = rest.match_indices(' ').nth(1).map_or((rest, ""), |(at, _)| (&rest[..at], &rest[at + 1..]));
+                let mut data = [0u8; 255];
+                let length = text.len().min(data.len());
+                data[..length].copy_from_slice(&text.as_bytes()[..length]);
+                self.exchange(net::UDP, target, &data[..length]);
+            }
+            "fetch" => self.exchange(net::TCP, rest, b"GET / HTTP/1.0\r\nHost: domovoy\r\n\r\n"),
             "repeat" => self.repeat(rest),
             "mem" => say!("memory in use: {} KiB", memory_in_use()),
             // Проверка сторожа: служба ИИ «зависает», ядро её перезапускает.
@@ -217,7 +258,9 @@ impl Shell {
 pub fn main() -> u64 {
     let Some(buffer) = memory_map(BUFFER) else { return 1 };
     let Some(ticks) = endpoint_create() else { return 1 };
-    let mut shell = Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, ticks };
+    let net_shared = memory_map(NET_BUFFER).map(|memory| unsafe { core::slice::from_raw_parts_mut(memory, net::BUFFER_BYTES) });
+    let mut shell =
+        Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, net_shared, ticks };
     say!("ready, type help and press enter");
     shell.load_settings();
 
