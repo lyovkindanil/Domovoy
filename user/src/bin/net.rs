@@ -18,9 +18,10 @@ const PORTS: u64 = 0;
 const MEMORY: u64 = 1;
 const INTERRUPT: u64 = 2;
 const INBOX: u64 = 3;
-const REPLIES: u64 = 4;
-/// Общая память с клиентом: данные UDP и TCP.
-const SHARED: u64 = 5;
+/// Дальше идут пары прав клиентов: канал для ответов и общая память с
+/// данными. Клиента служба узнаёт по метке права, с которым пришла просьба.
+const FIRST_CLIENT: u64 = 4;
+const CLIENTS: usize = 2;
 
 // Регистры устройства virtio (вариант с портами), считая от начала его портов.
 const GUEST_FEATURES: u64 = 0x04;
@@ -76,10 +77,14 @@ const MAX_RETRIES: u32 = 6;
 const UDP_TIMEOUT: u64 = 200;
 const TCP_TIMEOUT: u64 = 1000;
 
-/// Пакет IPv4, который сейчас собирается для отправки, и данные клиента,
-/// которые уходят по TCP (их, возможно, придётся отправить повторно).
+/// Пакет IPv4, который сейчас собирается для отправки.
 static mut PACKET: [u8; 1500] = [0; 1500];
-static mut REQUEST: [u8; 256] = [0; 256];
+/// Данные клиентов: то, что уходит по TCP (возможно, придётся повторить),
+/// и то, что пришло и ещё не забрано.
+const SEGMENT: usize = 1400;
+const RECEIVED_BYTES: usize = 16384;
+static mut OUTGOING: [[u8; net::BUFFER_BYTES]; CLIENTS] = [[0; net::BUFFER_BYTES]; CLIENTS];
+static mut RECEIVED: [[u8; RECEIVED_BYTES]; CLIENTS] = [[0; RECEIVED_BYTES]; CLIENTS];
 
 /// Сумма для контрольной суммы интернет-протоколов по нескольким кускам;
 /// нечётной длины может быть только последний.
@@ -100,29 +105,56 @@ fn checksum_of(parts: &[&[u8]]) -> [u8; 2] {
 enum TcpState {
     /// Отправили просьбу о соединении, ждём согласия.
     Opening,
-    /// Соединение открыто: наши данные ушли, принимаем ответ.
     Open,
+    /// Узел оборвал соединение или перестал отвечать.
+    Broken,
 }
 
-/// Обмен данными с узлом по просьбе клиента. Одновременно идёт один.
+/// Чего клиент сейчас ждёт от соединения.
+#[derive(Clone, Copy, PartialEq)]
+enum Waiting {
+    Nothing,
+    Connect,
+    Send,
+    Receive { limit: usize, deadline: u64 },
+}
+
+/// Соединение TCP клиента. У каждого клиента оно одно.
 #[derive(Clone, Copy)]
-struct Exchange {
-    tcp: bool,
+struct Connection {
     target: [u8; 4],
     port: u16,
     local_port: u16,
-    deadline: u64,
-    /// Сколько байт ответа уже лежит в общей памяти.
-    received: usize,
-    // Дальше — только для TCP.
     state: TcpState,
-    /// Наш начальный номер в потоке и следующий номер, которого ждём от узла.
+    /// Наш начальный номер в потоке, сколько наших байт узел подтвердил и
+    /// следующий номер, которого ждём от узла.
     first_sequence: u32,
+    sent: u32,
     expected: u32,
-    request_length: usize,
-    request_confirmed: bool,
+    /// Данные клиента в пути: сколько их всего и сколько уже подтверждено.
+    outgoing: usize,
+    confirmed: usize,
     retry_at: u64,
     retries: u32,
+    /// Сколько принятых байт ждут, пока клиент их заберёт.
+    received: usize,
+    peer_closed: bool,
+    waiting: Waiting,
+}
+
+/// Датаграмма UDP, на которую клиент ждёт ответ.
+#[derive(Clone, Copy)]
+struct Datagram {
+    target: [u8; 4],
+    local_port: u16,
+    deadline: u64,
+}
+
+struct Client {
+    replies: u64,
+    shared: &'static mut [u8],
+    connection: Option<Connection>,
+    datagram: Option<Datagram>,
 }
 
 #[repr(C)]
@@ -223,8 +255,8 @@ struct Ping {
     deadline: u64,
     /// Запрос уже ушёл в сеть (иначе ждём адрес шлюза).
     sent: bool,
-    /// Ответа ждёт клиент (иначе это собственная проверка службы).
-    for_client: bool,
+    /// Ответа ждёт этот клиент (иначе это собственная проверка службы).
+    client: Option<usize>,
 }
 
 struct Network {
@@ -241,8 +273,7 @@ struct Network {
     /// Идёт получение адреса: номер разговора с сервером и срок ожидания.
     dhcp: Option<(u32, u64)>,
     ping: Option<Ping>,
-    exchange: Option<Exchange>,
-    shared: &'static mut [u8],
+    clients: [Option<Client>; CLIENTS],
     sequence: u16,
     answered_pings: u64,
 }
@@ -314,11 +345,11 @@ impl Network {
         self.send_icmp(gateway, target, 8, &rest);
     }
 
-    fn start_ping(&mut self, target: [u8; 4], for_client: bool) {
+    fn start_ping(&mut self, target: [u8; 4], client: Option<usize>) {
         self.sequence = self.sequence.wrapping_add(1);
         let now = time();
         self.ping =
-            Some(Ping { target, sequence: self.sequence, started: now, deadline: now + PING_TIMEOUT, sent: false, for_client });
+            Some(Ping { target, sequence: self.sequence, started: now, deadline: now + PING_TIMEOUT, sent: false, client });
         timer(INBOX, PING_TIMEOUT);
         if self.gateway_mac.is_some() {
             self.send_ping();
@@ -350,97 +381,207 @@ impl Network {
         self.send_frame(gateway, TYPE_IPV4, &packet[..length]);
     }
 
-    /// Отправить отрезок TCP текущего обмена.
-    fn send_tcp(&mut self, flags: u8, data: &[u8]) {
-        let Some(exchange) = self.exchange else { return };
+    /// Ответить клиенту. Служба не ждёт, пока он прочитает ответ.
+    fn reply(&mut self, client: usize, word: u64) {
+        if let Some(client) = &self.clients[client] {
+            post(client.replies, word);
+        }
+    }
+
+    fn connection(&self, client: usize) -> Option<Connection> {
+        self.clients[client].as_ref().and_then(|client| client.connection)
+    }
+
+    fn update(&mut self, client: usize, change: impl FnOnce(&mut Connection)) {
+        if let Some(connection) = self.clients[client].as_mut().and_then(|client| client.connection.as_mut()) {
+            change(connection);
+        }
+    }
+
+    /// Отправить отрезок TCP по соединению клиента.
+    fn send_tcp(&mut self, client: usize, flags: u8, data: &[u8]) {
+        let Some(connection) = self.connection(client) else { return };
         // Просьба о соединении занимает один номер в потоке, данные идут за ней.
-        let sent = if flags & SYN != 0 { 0 } else { 1 + if data.is_empty() { exchange.request_length as u32 } else { 0 } };
-        let sequence = exchange.first_sequence.wrapping_add(sent);
+        let position = if flags & SYN != 0 { 0 } else { connection.sent.wrapping_add(1) };
+        let sequence = connection.first_sequence.wrapping_add(position);
         let size = if flags & SYN != 0 { 24 } else { 20 };
+        let window = (RECEIVED_BYTES - connection.received).min(0xFFFF) as u16;
         let mut header = [0u8; 24];
-        header[..2].copy_from_slice(&exchange.local_port.to_be_bytes());
-        header[2..4].copy_from_slice(&exchange.port.to_be_bytes());
+        header[..2].copy_from_slice(&connection.local_port.to_be_bytes());
+        header[2..4].copy_from_slice(&connection.port.to_be_bytes());
         header[4..8].copy_from_slice(&sequence.to_be_bytes());
-        header[8..12].copy_from_slice(&exchange.expected.to_be_bytes());
+        header[8..12].copy_from_slice(&connection.expected.to_be_bytes());
         header[12] = (size as u8 / 4) << 4;
         header[13] = flags;
-        header[14..16].copy_from_slice(&WINDOW.to_be_bytes());
+        header[14..16].copy_from_slice(&window.to_be_bytes());
         // При открытии сообщаем наибольший размер отрезка, который примем.
         header[20..24].copy_from_slice(&[2, 4, 0x05, 0xB4]);
         let length = ((size + data.len()) as u16).to_be_bytes();
-        let pseudo = [
-            self.address[0], self.address[1], self.address[2], self.address[3],
-            exchange.target[0], exchange.target[1], exchange.target[2], exchange.target[3],
-            0, PROTOCOL_TCP, length[0], length[1],
-        ];
+        let (ours, theirs) = (self.address, connection.target);
+        let pseudo = [ours[0], ours[1], ours[2], ours[3], theirs[0], theirs[1], theirs[2], theirs[3], 0, PROTOCOL_TCP, length[0], length[1]];
         let sum = checksum_of(&[&pseudo, &header[..size], data]);
         header[16..18].copy_from_slice(&sum);
-        self.send_ip(PROTOCOL_TCP, exchange.target, &[&header[..size], data]);
+        self.send_ip(PROTOCOL_TCP, connection.target, &[&header[..size], data]);
     }
 
-    /// Отправить (или повторить) данные клиента по открытому соединению.
-    fn send_request(&mut self) {
-        let Some(exchange) = self.exchange else { return };
-        let request = unsafe { &*(&raw const REQUEST) };
-        self.send_tcp(ACK | PUSH, &request[..exchange.request_length]);
+    /// Отправить (или повторить) очередной отрезок данных клиента.
+    fn send_chunk(&mut self, client: usize) {
+        let Some(connection) = self.connection(client) else { return };
+        let outgoing = unsafe { &(*(&raw const OUTGOING))[client] };
+        let end = (connection.confirmed + SEGMENT).min(connection.outgoing);
+        if end > connection.confirmed {
+            self.send_tcp(client, ACK | PUSH, &outgoing[connection.confirmed..end]);
+        }
     }
 
-    /// Клиент просит обменяться данными с узлом.
-    fn start_exchange(&mut self, tcp: bool, word: u64) {
-        let length = (word >> 48 & 0xFF) as usize;
-        if self.exchange.is_some() || self.gateway_mac.is_none() {
-            send(REPLIES, net::FAILED);
-            return;
+    /// Клиент просит открыть соединение с узлом.
+    fn connect(&mut self, client: usize, word: u64) {
+        if self.connection(client).is_some() || self.gateway_mac.is_none() {
+            return self.reply(client, net::FAILED);
         }
         self.sequence = self.sequence.wrapping_add(1);
         let now = time();
-        self.exchange = Some(Exchange {
-            tcp,
+        let connection = Connection {
             target: (word as u32).to_be_bytes(),
             port: (word >> 32) as u16,
             local_port: 49152 + self.sequence % 1000,
-            deadline: now + if tcp { TCP_TIMEOUT } else { UDP_TIMEOUT },
-            received: 0,
             state: TcpState::Opening,
             first_sequence: (now as u32).wrapping_mul(64021).wrapping_add(self.sequence as u32),
+            sent: 0,
             expected: 0,
-            request_length: length,
-            request_confirmed: false,
+            outgoing: 0,
+            confirmed: 0,
             retry_at: now + RETRY_TICKS,
             retries: 0,
+            received: 0,
+            peer_closed: false,
+            waiting: Waiting::Connect,
+        };
+        if let Some(client) = self.clients[client].as_mut() {
+            client.connection = Some(connection);
+        }
+        timer(INBOX, RETRY_TICKS / 2);
+        self.send_tcp(client, SYN, &[]);
+    }
+
+    /// Клиент положил данные в общую память и просит их отправить.
+    fn start_send(&mut self, client: usize, length: usize) {
+        let ready = self.connection(client).is_some_and(|connection| {
+            connection.state == TcpState::Open && connection.waiting == Waiting::Nothing && connection.outgoing == connection.confirmed
         });
-        let request = unsafe { &mut *(&raw mut REQUEST) };
-        request[..length].copy_from_slice(&self.shared[..length]);
-        timer(INBOX, RETRY_TICKS);
-        if tcp {
-            self.send_tcp(SYN, &[]);
+        if !ready || length == 0 || length > net::BUFFER_BYTES {
+            return self.reply(client, net::FAILED);
+        }
+        if let Some(client_state) = &self.clients[client] {
+            let outgoing = unsafe { &mut (*(&raw mut OUTGOING))[client] };
+            outgoing[..length].copy_from_slice(&client_state.shared[..length]);
+        }
+        let now = time();
+        self.update(client, |connection| {
+            (connection.outgoing, connection.confirmed) = (length, 0);
+            (connection.retry_at, connection.retries) = (now + RETRY_TICKS, 0);
+            connection.waiting = Waiting::Send;
+        });
+        self.send_chunk(client);
+    }
+
+    /// Клиент просит принятые данные: отдаём, что есть, или ждём.
+    fn start_receive(&mut self, client: usize, limit: usize) {
+        if self.connection(client).is_none_or(|connection| connection.waiting != Waiting::Nothing) {
+            return self.reply(client, net::FAILED);
+        }
+        let waiting = Waiting::Receive { limit: limit.clamp(1, net::BUFFER_BYTES), deadline: time() + TCP_TIMEOUT };
+        self.update(client, |connection| connection.waiting = waiting);
+        self.deliver(client);
+    }
+
+    /// Если клиент ждёт данных и они есть (или уже не придут) — отвечаем.
+    fn deliver(&mut self, client: usize) {
+        let Some(connection) = self.connection(client) else { return };
+        let Waiting::Receive { limit, .. } = connection.waiting else { return };
+        let answer = if connection.received > 0 {
+            let count = connection.received.min(limit);
+            let received = unsafe { &mut (*(&raw mut RECEIVED))[client] };
+            if let Some(client) = self.clients[client].as_mut() {
+                client.shared[..count].copy_from_slice(&received[..count]);
+            }
+            received.copy_within(count..connection.received, 0);
+            self.update(client, |connection| connection.received -= count);
+            count as u64
+        } else if connection.peer_closed {
+            0 // узел всё передал и закрыл соединение
+        } else if connection.state == TcpState::Broken {
+            net::FAILED
         } else {
-            let Some(exchange) = self.exchange else { return };
-            let mut header = [0u8; 8];
-            header[..2].copy_from_slice(&exchange.local_port.to_be_bytes());
-            header[2..4].copy_from_slice(&exchange.port.to_be_bytes());
-            header[4..6].copy_from_slice(&((8 + length) as u16).to_be_bytes());
-            // Контрольная сумма UDP в IPv4 необязательна: ноль значит «нет».
-            self.send_ip(PROTOCOL_UDP, exchange.target, &[&header, &request[..length]]);
+            return;
+        };
+        self.update(client, |connection| connection.waiting = Waiting::Nothing);
+        self.reply(client, answer);
+        // Места для данных стало больше: сообщаем об этом узлу.
+        if answer != 0 && answer != net::FAILED && connection.state == TcpState::Open && !connection.peer_closed {
+            self.send_tcp(client, ACK, &[]);
         }
     }
 
-    /// Обмен закончен: клиент получает длину ответа или отказ.
-    fn finish_exchange(&mut self, succeeded: bool) {
-        let Some(exchange) = self.exchange.take() else { return };
-        if self.ping.is_none() {
-            timer(INBOX, 0);
+    /// Клиент закрывает соединение.
+    fn close(&mut self, client: usize) {
+        if self.connection(client).is_some_and(|connection| connection.state == TcpState::Open) {
+            self.send_tcp(client, FIN | ACK, &[]);
         }
-        send(REPLIES, if succeeded { exchange.received as u64 } else { net::FAILED });
+        if let Some(client) = self.clients[client].as_mut() {
+            client.connection = None;
+        }
+        self.reply(client, 0);
     }
 
-    /// Положить пришедшие данные в общую память; лишнее отбрасывается.
-    fn keep(&mut self, data: &[u8]) {
-        let Some(exchange) = self.exchange.as_mut() else { return };
-        let room = self.shared.len() - exchange.received;
-        let kept = data.len().min(room);
-        self.shared[exchange.received..exchange.received + kept].copy_from_slice(&data[..kept]);
-        exchange.received += kept;
+    /// Соединение оборвалось: тот, кто чего-то ждал, получает отказ (а тот,
+    /// кто ждал данных, сначала получает уже принятое).
+    fn fail(&mut self, client: usize) {
+        let Some(connection) = self.connection(client) else { return };
+        self.update(client, |connection| connection.state = TcpState::Broken);
+        match connection.waiting {
+            Waiting::Connect | Waiting::Send => {
+                self.update(client, |connection| connection.waiting = Waiting::Nothing);
+                self.reply(client, net::FAILED);
+            }
+            Waiting::Receive { .. } => self.deliver(client),
+            Waiting::Nothing => {}
+        }
+    }
+
+    /// Клиент просит отправить датаграмму UDP и ждёт ответную.
+    fn start_datagram(&mut self, client: usize, word: u64) {
+        let length = (word >> 48 & 0xFF) as usize;
+        let busy = self.clients[client].as_ref().is_none_or(|client| client.datagram.is_some());
+        if busy || self.gateway_mac.is_none() {
+            return self.reply(client, net::FAILED);
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let datagram = Datagram { target: (word as u32).to_be_bytes(), local_port: 49152 + self.sequence % 1000, deadline: time() + UDP_TIMEOUT };
+        let mut message = [0u8; 8 + 255];
+        message[..2].copy_from_slice(&datagram.local_port.to_be_bytes());
+        message[2..4].copy_from_slice(&((word >> 32) as u16).to_be_bytes());
+        message[4..6].copy_from_slice(&((8 + length) as u16).to_be_bytes());
+        // Контрольная сумма UDP в IPv4 необязательна: ноль значит «нет».
+        if let Some(client) = self.clients[client].as_mut() {
+            message[8..8 + length].copy_from_slice(&client.shared[..length]);
+            client.datagram = Some(datagram);
+        }
+        timer(INBOX, RETRY_TICKS / 2);
+        self.send_ip(PROTOCOL_UDP, datagram.target, &[&message[..8 + length]]);
+    }
+
+    /// Просьба клиента.
+    fn request(&mut self, client: usize, word: u64) {
+        match word >> 56 {
+            net::PING if self.ping.is_none() => self.start_ping((word as u32).to_be_bytes(), Some(client)),
+            net::UDP => self.start_datagram(client, word),
+            net::CONNECT => self.connect(client, word),
+            net::SEND => self.start_send(client, (word & 0xFFFF) as usize),
+            net::RECEIVE => self.start_receive(client, (word & 0xFFFF) as usize),
+            net::CLOSE => self.close(client),
+            _ => self.reply(client, net::FAILED),
+        }
     }
 
     /// Сообщение серверу, который выдаёт адреса: ищем его (`DHCP_DISCOVER`)
@@ -491,7 +632,7 @@ impl Network {
         let ([a, b, c, d], [e, f, g, h]) = (self.address, self.gateway);
         say!("address {}.{}.{}.{} {}, gateway {}.{}.{}.{}", a, b, c, d, source, e, f, g, h);
         // Проверка: спрашиваем шлюз.
-        self.start_ping(self.gateway, false);
+        self.start_ping(self.gateway, None);
     }
 
     /// Ответ сервера, который выдаёт адреса.
@@ -535,64 +676,88 @@ impl Network {
         if datagram[2..4] == DHCP_CLIENT_PORT.to_be_bytes() {
             return self.handle_dhcp(&datagram[8..]);
         }
-        let Some(exchange) = self.exchange else { return };
-        let ours = !exchange.tcp && from == exchange.target && datagram[2..4] == exchange.local_port.to_be_bytes();
-        if ours {
-            self.keep(&datagram[8..]);
-            self.finish_exchange(true);
-        }
+        let waiting = |client: &Option<Client>| {
+            client.as_ref().and_then(|client| client.datagram).is_some_and(|awaited| {
+                from == awaited.target && datagram[2..4] == awaited.local_port.to_be_bytes()
+            })
+        };
+        let Some(index) = self.clients.iter().position(waiting) else { return };
+        let Some(client) = self.clients[index].as_mut() else { return };
+        let length = (datagram.len() - 8).min(client.shared.len());
+        client.shared[..length].copy_from_slice(&datagram[8..8 + length]);
+        client.datagram = None;
+        self.reply(index, length as u64);
     }
 
     fn handle_tcp(&mut self, from: [u8; 4], segment: &[u8]) {
-        let Some(exchange) = self.exchange else { return };
         let offset = if segment.len() >= 20 { (segment[12] >> 4) as usize * 4 } else { 0 };
-        let ours = exchange.tcp
-            && from == exchange.target
-            && (20..=segment.len()).contains(&offset)
-            && segment[..2] == exchange.port.to_be_bytes()
-            && segment[2..4] == exchange.local_port.to_be_bytes();
-        if !ours {
+        if !(20..=segment.len()).contains(&offset) {
             return;
         }
+        let ours = |client: &Option<Client>| {
+            client.as_ref().and_then(|client| client.connection).is_some_and(|connection| {
+                from == connection.target
+                    && segment[..2] == connection.port.to_be_bytes()
+                    && segment[2..4] == connection.local_port.to_be_bytes()
+            })
+        };
+        let Some(client) = self.clients.iter().position(ours) else { return };
+        let Some(connection) = self.connection(client) else { return };
         let number = |at: usize| u32::from_be_bytes([segment[at], segment[at + 1], segment[at + 2], segment[at + 3]]);
         let (sequence, confirmed, flags, data) = (number(4), number(8), segment[13], &segment[offset..]);
         if flags & RST != 0 {
-            // Узел оборвал соединение: отдаём то, что успели принять.
-            self.finish_exchange(exchange.received > 0);
-            return;
+            return self.fail(client);
         }
-        if exchange.state == TcpState::Opening {
-            if flags & (SYN | ACK) == SYN | ACK && confirmed == exchange.first_sequence.wrapping_add(1) {
-                if let Some(exchange) = self.exchange.as_mut() {
-                    exchange.state = TcpState::Open;
-                    exchange.expected = sequence.wrapping_add(1);
-                    exchange.retries = 0;
-                    exchange.retry_at = time() + RETRY_TICKS;
+        let now = time();
+        match connection.state {
+            TcpState::Opening => {
+                if flags & (SYN | ACK) == SYN | ACK && confirmed == connection.first_sequence.wrapping_add(1) {
+                    self.update(client, |connection| {
+                        connection.state = TcpState::Open;
+                        connection.expected = sequence.wrapping_add(1);
+                        connection.waiting = Waiting::Nothing;
+                    });
+                    self.send_tcp(client, ACK, &[]);
+                    self.reply(client, 0);
                 }
-                self.send_request();
+                return;
             }
-            return;
+            TcpState::Broken => return,
+            TcpState::Open => {}
         }
-        let all_sent = exchange.first_sequence.wrapping_add(1 + exchange.request_length as u32);
-        let in_order = sequence == exchange.expected;
-        if let Some(exchange) = self.exchange.as_mut() {
-            exchange.request_confirmed |= flags & ACK != 0 && confirmed == all_sent;
-            if in_order {
-                exchange.expected = sequence.wrapping_add(data.len() as u32 + (flags & FIN != 0) as u32);
+        // Узел подтвердил отрезок наших данных: отправляем следующий.
+        let chunk = (connection.outgoing - connection.confirmed).min(SEGMENT);
+        let chunk_end = connection.first_sequence.wrapping_add(1 + connection.sent + chunk as u32);
+        if chunk > 0 && flags & ACK != 0 && confirmed == chunk_end {
+            self.update(client, |connection| {
+                connection.sent = connection.sent.wrapping_add(chunk as u32);
+                connection.confirmed += chunk;
+                (connection.retry_at, connection.retries) = (now + RETRY_TICKS, 0);
+            });
+            if connection.confirmed + chunk < connection.outgoing {
+                self.send_chunk(client);
+            } else if connection.waiting == Waiting::Send {
+                self.update(client, |connection| connection.waiting = Waiting::Nothing);
+                self.reply(client, connection.outgoing as u64);
             }
         }
-        if in_order {
-            self.keep(data);
+        // Данные принимаем только по порядку и только если для них есть место.
+        if sequence == connection.expected && data.len() <= RECEIVED_BYTES - connection.received {
+            let received = unsafe { &mut (*(&raw mut RECEIVED))[client] };
+            received[connection.received..connection.received + data.len()].copy_from_slice(data);
+            let finished = flags & FIN != 0;
+            self.update(client, |connection| {
+                connection.received += data.len();
+                connection.expected = sequence.wrapping_add(data.len() as u32 + finished as u32);
+                connection.peer_closed |= finished;
+            });
         }
-        if in_order && flags & FIN != 0 {
-            // Узел всё передал и закрывает соединение: закрываем и мы.
-            self.send_tcp(FIN | ACK, &[]);
-            self.finish_exchange(true);
-        } else if !data.is_empty() || flags & FIN != 0 {
+        if !data.is_empty() || flags & FIN != 0 {
             // Подтверждаем принятое; на отрезок не по порядку повторяем
             // прежнее подтверждение, чтобы узел прислал пропущенное.
-            self.send_tcp(ACK, &[]);
+            self.send_tcp(client, ACK, &[]);
         }
+        self.deliver(client);
     }
 
     /// Тик таймера: повторяем неподтверждённое и следим за сроками.
@@ -603,35 +768,47 @@ impl Network {
         if self.ping.as_ref().is_some_and(|ping| time() >= ping.deadline) {
             self.finish_ping(false);
         }
-        let Some(exchange) = self.exchange else { return };
         let now = time();
-        if now >= exchange.deadline || exchange.retries > MAX_RETRIES {
-            if exchange.tcp && exchange.state == TcpState::Open {
-                self.send_tcp(RST | ACK, &[]);
+        let mut busy = self.dhcp.is_some() || self.ping.is_some();
+        for client in 0..CLIENTS {
+            let Some(state) = self.clients[client].as_mut() else { continue };
+            if state.datagram.is_some_and(|datagram| now >= datagram.deadline) {
+                state.datagram = None;
+                self.reply(client, net::FAILED);
             }
-            // Узел, который не закрыл соединение сам, всё же мог ответить.
-            self.finish_exchange(exchange.received > 0);
-            return;
+            let Some(connection) = self.connection(client) else { continue };
+            let unconfirmed = connection.state == TcpState::Opening || connection.confirmed < connection.outgoing;
+            if connection.state != TcpState::Broken && unconfirmed && now >= connection.retry_at {
+                if connection.retries >= MAX_RETRIES {
+                    self.fail(client);
+                } else {
+                    self.update(client, |connection| {
+                        connection.retries += 1;
+                        connection.retry_at = now + RETRY_TICKS;
+                    });
+                    match connection.state {
+                        TcpState::Opening => self.send_tcp(client, SYN, &[]),
+                        _ => self.send_chunk(client),
+                    }
+                }
+            }
+            if matches!(connection.waiting, Waiting::Receive { deadline, .. } if now >= deadline) {
+                self.update(client, |connection| connection.waiting = Waiting::Nothing);
+                self.reply(client, net::FAILED);
+            }
         }
-        if exchange.tcp && now >= exchange.retry_at && !exchange.request_confirmed {
-            if let Some(exchange) = self.exchange.as_mut() {
-                exchange.retries += 1;
-                exchange.retry_at = now + RETRY_TICKS;
-            }
-            match exchange.state {
-                TcpState::Opening => self.send_tcp(SYN, &[]),
-                TcpState::Open => self.send_request(),
-            }
+        busy |= self.clients.iter().flatten().any(|client| client.connection.is_some() || client.datagram.is_some());
+        if busy {
+            timer(INBOX, RETRY_TICKS / 2);
         }
-        timer(INBOX, RETRY_TICKS / 2);
     }
 
     fn finish_ping(&mut self, answered: bool) {
         let Some(ping) = self.ping.take() else { return };
-        timer(INBOX, if self.exchange.is_some() { RETRY_TICKS / 2 } else { 0 });
+        timer(INBOX, RETRY_TICKS / 2);
         let [a, b, c, d] = ping.target;
-        if ping.for_client {
-            send(REPLIES, if answered { time() - ping.started } else { net::FAILED });
+        if let Some(client) = ping.client {
+            self.reply(client, if answered { time() - ping.started } else { net::FAILED });
         } else if answered {
             say!("{}.{}.{}.{} answered ping, the network works", a, b, c, d);
         } else {
@@ -708,7 +885,6 @@ pub fn main() -> u64 {
     else {
         return 1;
     };
-    let Some(shared) = memory_map(SHARED) else { return 1 };
     let mut mac = [0u8; 6];
     for (index, byte) in mac.iter_mut().enumerate() {
         *byte = register_read(MAC_ADDRESS + index as u64, 1) as u8;
@@ -725,8 +901,11 @@ pub fn main() -> u64 {
         names: [0; 4],
         dhcp: None,
         ping: None,
-        exchange: None,
-        shared: unsafe { core::slice::from_raw_parts_mut(shared, net::BUFFER_BYTES) },
+        clients: core::array::from_fn(|index| {
+            let (replies, memory) = (FIRST_CLIENT + index as u64 * 2, FIRST_CLIENT + index as u64 * 2 + 1);
+            let shared = memory_map(memory)?;
+            Some(Client { replies, shared: unsafe { core::slice::from_raw_parts_mut(shared, net::BUFFER_BYTES) }, connection: None, datagram: None })
+        }),
         sequence: 0,
         answered_pings: 0,
     };
@@ -752,7 +931,8 @@ pub fn main() -> u64 {
     // Сначала получаем адрес у сети, затем проверяем связь со шлюзом.
     network.start_dhcp();
 
-    while let Some(word) = receive(INBOX) {
+    while let Some(message) = receive_message(INBOX) {
+        let word = message.word;
         if word >= note::BASE {
             if word & note::INTERRUPT != 0 {
                 register_read(INTERRUPT_STATUS, 1); // чтение снимает сигнал карты
@@ -769,14 +949,15 @@ pub fn main() -> u64 {
             if word & note::TIMER != 0 {
                 network.on_timer();
             }
-        } else if word >> 56 == net::PING {
-            if network.ping.is_some() {
-                send(REPLIES, net::FAILED);
-            } else {
-                network.start_ping((word as u32).to_be_bytes(), true);
-            }
-        } else if word >> 56 == net::UDP || word >> 56 == net::TCP {
-            network.start_exchange(word >> 56 == net::TCP, word);
+            continue;
+        }
+        if let Some(right) = message.right {
+            drop_right(right);
+        }
+        // Клиент — тот, чьей меткой помечено право, с которым пришла просьба.
+        let client = (message.badge as usize).wrapping_sub(1);
+        if client < CLIENTS && network.clients[client].is_some() {
+            network.request(client, word);
         }
     }
     0

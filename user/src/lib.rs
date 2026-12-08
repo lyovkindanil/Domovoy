@@ -640,12 +640,80 @@ pub mod net {
     /// адрес в младших 32 битах. Ответ — длина пришедших данных (они в той
     /// же памяти) или `FAILED`.
     pub const UDP: u64 = 2;
-    /// Открыть соединение TCP, отправить данные и принять всё, что пришлёт
-    /// узел, пока он не закроет соединение. Поля и ответ те же, что у `UDP`.
-    pub const TCP: u64 = 3;
+    /// Открыть соединение TCP: порт в битах 32–47, адрес в младших 32
+    /// битах. У клиента одно соединение. Ответ — 0 или `FAILED`.
+    pub const CONNECT: u64 = 3;
+    /// Отправить по соединению данные из общей памяти; длина в младших
+    /// битах. Ответ приходит, когда узел всё подтвердил.
+    pub const SEND: u64 = 4;
+    /// Принять данные: не больше, чем указано в младших битах. Ответ —
+    /// их длина (данные в общей памяти), 0, если узел закрыл соединение,
+    /// или `FAILED`, если оно оборвалось либо узел долго молчит.
+    pub const RECEIVE: u64 = 5;
+    /// Закрыть соединение.
+    pub const CLOSE: u64 = 6;
     /// Размер общей памяти клиента и службы в байтах.
     pub const BUFFER_BYTES: usize = 4096;
     pub const FAILED: u64 = 0xFFFF_FFFF;
+
+    /// Клиент сетевой службы: право просить её, канал с её ответами и
+    /// общая с ней память для данных.
+    pub struct Client {
+        requests: u64,
+        replies: u64,
+        shared: &'static mut [u8],
+    }
+
+    impl Client {
+        pub fn new(requests: u64, replies: u64, memory: u64) -> Option<Client> {
+            let shared = crate::memory_map(memory)?;
+            Some(Client { requests, replies, shared: unsafe { core::slice::from_raw_parts_mut(shared, BUFFER_BYTES) } })
+        }
+
+        fn ask(&mut self, word: u64) -> Option<u64> {
+            if !crate::send(self.requests, word) {
+                return None;
+            }
+            crate::receive(self.replies).filter(|&reply| reply != FAILED)
+        }
+
+        /// Проверить связь с узлом. Возвращает время отклика в тиках.
+        pub fn ping(&mut self, address: u64) -> Option<u64> {
+            self.ask(PING << 56 | address)
+        }
+
+        /// Отправить датаграмму UDP и дождаться ответной.
+        pub fn datagram(&mut self, address: u64, port: u16, data: &[u8]) -> Option<&[u8]> {
+            let length = data.len().min(255);
+            self.shared[..length].copy_from_slice(&data[..length]);
+            let received = self.ask(UDP << 56 | (length as u64) << 48 | (port as u64) << 32 | address)?;
+            Some(&self.shared[..(received as usize).min(BUFFER_BYTES)])
+        }
+
+        /// Открыть соединение TCP с узлом.
+        pub fn connect(&mut self, address: u64, port: u16) -> bool {
+            self.ask(CONNECT << 56 | (port as u64) << 32 | address).is_some()
+        }
+
+        /// Отправить данные по соединению и дождаться, пока узел их получит.
+        pub fn send(&mut self, data: &[u8]) -> bool {
+            data.chunks(BUFFER_BYTES).all(|chunk| {
+                self.shared[..chunk.len()].copy_from_slice(chunk);
+                self.ask(SEND << 56 | chunk.len() as u64).is_some()
+            })
+        }
+
+        /// Принять данные, не больше `limit` байт. Пустой ответ значит, что
+        /// узел закрыл соединение; `None` — что оно оборвалось.
+        pub fn receive(&mut self, limit: usize) -> Option<&[u8]> {
+            let received = self.ask(RECEIVE << 56 | limit.min(BUFFER_BYTES) as u64)?;
+            Some(&self.shared[..(received as usize).min(BUFFER_BYTES)])
+        }
+
+        pub fn close(&mut self) {
+            self.ask(CLOSE << 56);
+        }
+    }
 
     /// Имена узлов: как спросить у сервера имён адрес и разобрать ответ.
     /// Сам вопрос уходит датаграммой UDP на порт 53.

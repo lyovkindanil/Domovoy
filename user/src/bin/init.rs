@@ -100,6 +100,7 @@ pub fn main() -> u64 {
     const VIRTIO_PORTS: u64 = 64;
     // Общая память оболочки и сетевой службы: в ней ходят данные UDP и TCP.
     let net_buffer = memory_create(1);
+    let (Some(model_replies), model_buffer) = (endpoint_create(), memory_create(1)) else { return 1 };
     while let Some(device) = receive(found) {
         if device == 0 {
             break;
@@ -113,6 +114,9 @@ pub fn main() -> u64 {
                 derive(net_inbox, rights::RECEIVE),
                 derive(net_replies, rights::SEND),
                 net_buffer,
+                // Второй клиент сети — служба, которая говорит с моделью ИИ.
+                derive(model_replies, rights::SEND),
+                model_buffer,
             ];
             if rights.iter().any(|right| right.is_none()) {
                 return 1;
@@ -147,7 +151,8 @@ pub fn main() -> u64 {
                         files_buffer,
                         keys_in,
                         LAUNCHER,
-                        derive(net_inbox, rights::SEND).unwrap_or(NONE),
+                        // Метка 1: по ней сетевая служба узнаёт оболочку.
+                        derive_badged(net_inbox, rights::SEND, 1).unwrap_or(NONE),
                         derive(net_replies, rights::RECEIVE).unwrap_or(NONE),
                         windows,
                         derive_badged(screen_inbox, rights::SEND, screen::BADGE_SETTINGS).unwrap_or(NONE),

@@ -34,8 +34,8 @@ const NAME: usize = 48;
 
 struct Shell {
     shared: &'static mut [u8],
-    /// Общая память с сетевой службой, если сеть есть.
-    net_shared: Option<&'static mut [u8]>,
+    /// Сетевая служба, если сеть есть.
+    network: Option<net::Client>,
     /// Собственный канал оболочки: по нему она ждёт по таймеру.
     ticks: u64,
 }
@@ -178,18 +178,6 @@ impl Shell {
         (parts == 4).then_some(address)
     }
 
-    /// Отправить данные узлу через сетевую службу и дождаться ответа: он
-    /// окажется в начале общей памяти. Возвращает его длину.
-    fn transfer(shared: &mut [u8], kind: u64, address: u64, port: u16, data: &[u8]) -> Option<usize> {
-        let length = data.len().min(255);
-        shared[..length].copy_from_slice(&data[..length]);
-        if !send(NET, kind << 56 | (length as u64) << 48 | (port as u64) << 32 | address) {
-            return None;
-        }
-        let received = receive(NET_REPLIES).filter(|&received| received != net::FAILED)?;
-        Some((received as usize).min(net::BUFFER_BYTES))
-    }
-
     /// Узнать адрес узла по имени. Сервер имён можно указать: `resolve
     /// NAME A.B.C.D PORT`, иначе спрашиваем тот, что даёт сеть.
     fn resolve(&mut self, arguments: &str) {
@@ -199,51 +187,72 @@ impl Shell {
         let port = parts.next().and_then(|port| port.parse::<u16>().ok()).unwrap_or(net::dns::PORT);
         let id = time() as u16 ^ 0x5A5A;
         let mut question = [0u8; 255];
-        let (Some(length), Some(shared)) = (net::dns::question(name, id, &mut question), self.net_shared.as_deref_mut()) else {
+        let (Some(length), Some(network)) = (net::dns::question(name, id, &mut question), self.network.as_mut()) else {
             say!("usage: resolve NAME");
             return;
         };
-        let found = Self::transfer(shared, net::UDP, server, port, &question[..length])
-            .and_then(|received| net::dns::answer(&shared[..received], id));
+        let found = network.datagram(server, port, &question[..length]).and_then(|reply| net::dns::answer(reply, id));
         match found {
             Some([a, b, c, d]) => say!("{} is {}.{}.{}.{}", name, a, b, c, d),
             None => say!("cannot resolve {}", name),
         }
     }
 
-    /// Обмен данными с узлом по UDP или TCP: отправляем `data`, показываем
-    /// начало ответа.
-    fn exchange(&mut self, kind: u64, arguments: &str, data: &[u8]) {
-        let mut parts = arguments.splitn(2, ' ');
-        let target = parts.next().and_then(Self::address).zip(parts.next().and_then(|port| port.trim().parse::<u16>().ok()));
-        let (Some((address, port)), Some(shared)) = (target, self.net_shared.as_deref_mut()) else {
-            say!("usage: udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT");
+    /// Адрес и порт из строки вида `10.0.2.2 80`.
+    fn target(arguments: &str) -> Option<(u64, u16)> {
+        let (address, port) = arguments.split_once(' ')?;
+        Self::address(address).zip(port.trim().parse::<u16>().ok())
+    }
+
+    /// Отправить узлу датаграмму UDP и показать ответ.
+    fn datagram(&mut self, arguments: &str) {
+        let (target, text) = arguments.match_indices(' ').nth(1).map_or((arguments, ""), |(at, _)| (&arguments[..at], &arguments[at + 1..]));
+        let (Some((address, port)), Some(network)) = (Self::target(target), self.network.as_mut()) else {
+            say!("usage: udp A.B.C.D PORT TEXT");
             return;
         };
-        let name = if kind == net::UDP { "udp" } else { "tcp" };
-        match Self::transfer(shared, kind, address, port, data) {
-            Some(received) => {
-                let answer = &shared[..received];
-                let line = answer.split(|&byte| byte == b'\r' || byte == b'\n').next().unwrap_or(&[]);
-                let shown = core::str::from_utf8(&line[..line.len().min(60)]).unwrap_or("not text");
-                say!("{} answer, {} bytes: {}", name, received, shown);
+        match network.datagram(address, port, text.as_bytes()) {
+            Some(answer) => {
+                let shown = core::str::from_utf8(&answer[..answer.len().min(60)]).unwrap_or("not text");
+                say!("udp answer, {} bytes: {}", answer.len(), shown);
             }
-            _ => say!("{} exchange failed", name),
+            None => say!("udp exchange failed"),
         }
     }
 
+    /// Открыть соединение TCP, запросить страницу и показать, что пришло.
+    fn fetch(&mut self, arguments: &str) {
+        let (Some((address, port)), Some(network)) = (Self::target(arguments), self.network.as_mut()) else {
+            say!("usage: fetch A.B.C.D PORT");
+            return;
+        };
+        if !network.connect(address, port) || !network.send(b"GET / HTTP/1.0\r\nHost: domovoy\r\n\r\n") {
+            network.close();
+            say!("tcp exchange failed");
+            return;
+        }
+        // Читаем, пока узел не закроет соединение; запоминаем первую строку.
+        let (mut total, mut first, mut length) = (0, [0u8; 60], 0);
+        while let Some(data) = network.receive(net::BUFFER_BYTES).filter(|data| !data.is_empty()) {
+            if total == 0 {
+                let line = data.split(|&byte| byte == b'\r' || byte == b'\n').next().unwrap_or(&[]);
+                length = line.len().min(first.len());
+                first[..length].copy_from_slice(&line[..length]);
+            }
+            total += data.len();
+        }
+        network.close();
+        say!("tcp answer, {} bytes: {}", total, core::str::from_utf8(&first[..length]).unwrap_or("not text"));
+    }
+
     fn ping(&mut self, text: &str) {
-        let Some(address) = Self::address(text) else {
+        let (Some(address), Some(network)) = (Self::address(text), self.network.as_mut()) else {
             say!("usage: ping A.B.C.D");
             return;
         };
-        if !send(NET, net::PING << 56 | address) {
-            say!("no network service");
-            return;
-        }
-        match receive(NET_REPLIES) {
-            Some(ticks) if ticks != net::FAILED => say!("{} answered in under {} ms", text, (ticks + 1) * 10),
-            _ => say!("{} did not answer", text),
+        match network.ping(address) {
+            Some(ticks) => say!("{} answered in under {} ms", text, (ticks + 1) * 10),
+            None => say!("{} did not answer", text),
         }
     }
 
@@ -262,15 +271,9 @@ impl Shell {
             "run" => self.run(rest, NONE),
             "open" => self.run(rest, Self::windows_for(rest)),
             "ping" => self.ping(rest),
-            "udp" => {
-                let (target, text) = rest.match_indices(' ').nth(1).map_or((rest, ""), |(at, _)| (&rest[..at], &rest[at + 1..]));
-                let mut data = [0u8; 255];
-                let length = text.len().min(data.len());
-                data[..length].copy_from_slice(&text.as_bytes()[..length]);
-                self.exchange(net::UDP, target, &data[..length]);
-            }
+            "udp" => self.datagram(rest),
             "resolve" => self.resolve(rest),
-            "fetch" => self.exchange(net::TCP, rest, b"GET / HTTP/1.0\r\nHost: domovoy\r\n\r\n"),
+            "fetch" => self.fetch(rest),
             "repeat" => self.repeat(rest),
             "mem" => say!("memory in use: {} KiB", memory_in_use()),
             // Проверка сторожа: служба ИИ «зависает», ядро её перезапускает.
@@ -286,9 +289,9 @@ impl Shell {
 pub fn main() -> u64 {
     let Some(buffer) = memory_map(BUFFER) else { return 1 };
     let Some(ticks) = endpoint_create() else { return 1 };
-    let net_shared = memory_map(NET_BUFFER).map(|memory| unsafe { core::slice::from_raw_parts_mut(memory, net::BUFFER_BYTES) });
+    let network = net::Client::new(NET, NET_REPLIES, NET_BUFFER);
     let mut shell =
-        Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, net_shared, ticks };
+        Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, network, ticks };
     say!("ready, type help and press enter");
     shell.load_settings();
 
