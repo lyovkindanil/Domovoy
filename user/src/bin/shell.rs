@@ -30,6 +30,8 @@ const NET_BUFFER: u64 = 9;
 /// право просить её и общая с ней память.
 const MODEL: u64 = 10;
 const MODEL_BUFFER: u64 = 11;
+/// Канал, в который файловая служба присылает ответы.
+const FILES_REPLIES: u64 = 12;
 /// Файл с доверенным сертификатом: им должны быть подписаны узлы.
 const AUTHORITY_FILE: &str = "ca.der";
 /// Ключ доступа к модели Claude. Лежит только на зашифрованном диске.
@@ -63,7 +65,7 @@ impl Shell {
         if !send(FILES, action << 56 | argument) {
             return None;
         }
-        receive(FILES).filter(|&reply| reply != files::FAILED)
+        receive(FILES_REPLIES).filter(|&reply| reply != files::FAILED)
     }
 
     /// Право, с которым программа открывает окна: у программы настроек оно

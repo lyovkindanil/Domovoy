@@ -1,9 +1,10 @@
 //! files — файловая служба с шифрованием.
 //!
 //! Хранит файлы на шифрованном томе (см. библиотеку `domovoy-volume`):
-//! драйвер диска и сам диск видят только шифртекст. Обслуживает одного
-//! клиента — оболочку: запрос приходит по каналу, имя файла и данные лежат
-//! в общей с клиентом памяти.
+//! драйвер диска и сам диск видят только шифртекст. Клиентов двое —
+//! оболочка и служба ИИ (она хранит здесь свой журнал). Запросы приходят в
+//! один канал, клиента выдаёт метка его права; имя файла и данные лежат в
+//! общей с клиентом памяти, ответ уходит в его собственный канал.
 //!
 //! Пароль тома пока задан в коде — до появления экрана входа.
 #![no_std]
@@ -14,8 +15,9 @@ use domovoy_volume::{Blocks, Error, Volume, DEVELOPMENT_PASSWORD, NAME, SECTOR};
 
 const DISK: u64 = 0;
 const DISK_BUFFER: u64 = 1;
-const CLIENT: u64 = 2;
-const CLIENT_BUFFER: u64 = 3;
+/// Канал запросов и по два права на клиента: общая память и канал ответов.
+const INBOX: u64 = 2;
+const CLIENT_RIGHTS: u64 = 3;
 
 /// Диск, до которого служба добирается через его драйвер.
 struct Disk {
@@ -115,9 +117,20 @@ pub fn main() -> u64 {
     say!("file note.txt: 900 bytes {} through encryption", if kept { "read back" } else { "written and read back" });
 
     // Обслуживание клиента. В общей памяти: имя файла, с 64-го байта — данные.
-    let Some(client_buffer) = memory_map(CLIENT_BUFFER) else { return 1 };
-    let shared = unsafe { core::slice::from_raw_parts_mut(client_buffer, files::BUFFER_BYTES) };
-    while let Some(request) = receive(CLIENT) {
+    let mut clients: [Option<&'static mut [u8]>; 2] = [None, None];
+    for (index, client) in clients.iter_mut().enumerate() {
+        let memory = CLIENT_RIGHTS + index as u64 * 2;
+        if let (Some(start), Some(pages)) = (memory_map(memory), memory_size(memory)) {
+            *client = Some(unsafe { core::slice::from_raw_parts_mut(start, pages as usize * 4096) });
+        }
+    }
+    while let Some(message) = receive_message(INBOX) {
+        let request = message.word;
+        if let Some(right) = message.right {
+            drop_right(right);
+        }
+        let index = (message.badge as usize).wrapping_sub(1);
+        let Some(shared) = clients.get_mut(index).and_then(|client| client.as_mut()) else { continue };
         let argument = (request & files::ARGUMENT) as usize;
         let (head, data) = shared.split_at_mut(files::DATA);
         let reply = match request >> 56 {
@@ -133,9 +146,7 @@ pub fn main() -> u64 {
             },
             _ => None,
         };
-        if !send(CLIENT, reply.unwrap_or(files::FAILED)) {
-            break;
-        }
+        post(CLIENT_RIGHTS + index as u64 * 2 + 1, reply.unwrap_or(files::FAILED));
     }
     0
 }

@@ -67,6 +67,7 @@ const SYSCALL_POWER_OFF: u64 = 32;
 const SYSCALL_MEMORY_UNMAP: u64 = 33;
 const SYSCALL_MEMORY_INFO: u64 = 34;
 const SYSCALL_EVENTS_BIND: u64 = 35;
+const SYSCALL_TASK_NAME: u64 = 36;
 /// Сколько сообщений, отправленных без ожидания, может лежать в канале.
 const POST_QUEUE_LENGTH: usize = 64;
 const SYSCALL_INTERRUPT_DONE: u64 = 21;
@@ -683,6 +684,20 @@ impl Kernel {
         Self::finish(trap, endpoint.map(|_| 0));
     }
 
+    /// Имя задачи для журнала службы ИИ: восемь байтов имени, начиная с
+    /// `rdx`. Нужно право слушать ИИ-шину: о задачах знает только её слушатель.
+    fn syscall_task_name(&mut self, trap: &mut TrapFrame) {
+        let allowed = matches!(self.right(trap.rdi, RIGHT_RECEIVE), Ok(Object::AiBus));
+        let name = self.tasks.get(trap.rsi as usize).filter(|task| allowed && task.state != TaskState::Free).map(|task| {
+            let mut bytes = [0u8; 8];
+            for (slot, byte) in bytes.iter_mut().zip(task.name.bytes().skip(trap.rdx as usize)) {
+                *slot = byte;
+            }
+            u64::from_le_bytes(bytes)
+        });
+        Self::finish(trap, name);
+    }
+
     /// Сторож службы ИИ. Если в шине давно лежат события, а служба их не
     /// забирает, она зависла: ядро завершает её и запускает заново с теми же
     /// правами. Остальная система всё это время работает как обычно.
@@ -853,6 +868,7 @@ impl Kernel {
             SYSCALL_SCREEN_TAKE => self.syscall_screen_take(trap),
             SYSCALL_LOG_BIND => self.syscall_log_bind(trap),
             SYSCALL_EVENTS_BIND => self.syscall_events_bind(trap),
+            SYSCALL_TASK_NAME => self.syscall_task_name(trap),
             SYSCALL_LOG_READ => self.syscall_log_read(trap),
             SYSCALL_TIME => {
                 trap.rax = 0;

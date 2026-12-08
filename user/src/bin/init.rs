@@ -72,7 +72,14 @@ pub fn main() -> u64 {
     // Просьбы к программе, которая говорит с моделью ИИ. Время нужно и ей:
     // по нему она проверяет сроки действия сертификатов.
     let Some(model_requests) = endpoint_create() else { return 1 };
-    if spawn(program::CLOCK, [clock_ports, clock_out, derive(model_requests, rights::SEND).unwrap_or(NONE)]).is_none() {
+    let clock_rights = [
+        clock_ports,
+        clock_out,
+        derive(model_requests, rights::SEND).unwrap_or(NONE),
+        // Время нужно и службе ИИ: им помечены записи её журнала.
+        derive_badged(ai_requests, rights::SEND, ai::BADGE_CLOCK).unwrap_or(NONE),
+    ];
+    if spawn_all(program::CLOCK, &clock_rights).is_none() {
         return 1;
     }
     let pci_ports = device_ports(DEVICES, 0xCF8, 8);
@@ -106,6 +113,8 @@ pub fn main() -> u64 {
     let (Some(model_replies), model_buffer) = (endpoint_create(), memory_create(1)) else { return 1 };
     // Общая память оболочки и программы, которая говорит с моделью ИИ.
     let model_shared = memory_create(model::BUFFER_PAGES);
+    // Через что служба ИИ хранит свой журнал на диске (если диск есть).
+    let (mut journal_requests, mut journal_buffer) = (None, None);
     while let Some(device) = receive(found) {
         if device == 0 {
             break;
@@ -146,13 +155,27 @@ pub fn main() -> u64 {
             else {
                 return 1;
             };
+            // Ответы оболочке идут в её канал, ответы службе ИИ — в канал
+            // её просьб, с меткой файловой службы.
+            let Some(files_replies) = endpoint_create() else { return 1 };
+            journal_buffer = memory_create(files::JOURNAL_PAGES);
+            journal_requests = derive_badged(files_channel, rights::SEND, files::BADGE_AI);
+            let files_rights = [
+                disk_channel,
+                disk_buffer,
+                derive(files_channel, rights::RECEIVE).unwrap_or(NONE),
+                files_buffer,
+                derive(files_replies, rights::SEND).unwrap_or(NONE),
+                journal_buffer.unwrap_or(NONE),
+                derive_badged(ai_requests, rights::SEND, ai::BADGE_FILES).unwrap_or(NONE),
+            ];
             say!("virtio disk found, starting its driver, the file service and the shell");
             let started = spawn_with(program::DISK, [ports, memory, disk_channel, disk_buffer, NONE]).is_some()
-                && spawn_with(program::FILES, [disk_channel, disk_buffer, files_channel, files_buffer, NONE]).is_some()
+                && spawn_all(program::FILES, &files_rights).is_some()
                 && spawn_all(
                     program::SHELL,
                     &[
-                        files_channel,
+                        derive_badged(files_channel, rights::SEND, files::BADGE_SHELL).unwrap_or(NONE),
                         files_buffer,
                         keys_in,
                         LAUNCHER,
@@ -165,6 +188,7 @@ pub fn main() -> u64 {
                         net_buffer.unwrap_or(NONE),
                         derive(model_requests, rights::SEND).unwrap_or(NONE),
                         model_shared.unwrap_or(NONE),
+                        derive(files_replies, rights::RECEIVE).unwrap_or(NONE),
                     ],
                 )
                 .is_some();
@@ -193,7 +217,14 @@ pub fn main() -> u64 {
     }
     let ai_inbox = derive(ai_requests, rights::RECEIVE).unwrap_or(NONE);
     // Третье право службы — просьбы к программе, которая говорит с моделью.
-    if spawn(program::AI, [0, ai_inbox, derive(model_requests, rights::SEND).unwrap_or(NONE)]).is_none() {
+    let ai_rights = [
+        0,
+        ai_inbox,
+        derive(model_requests, rights::SEND).unwrap_or(NONE),
+        journal_requests.unwrap_or(NONE),
+        journal_buffer.unwrap_or(NONE),
+    ];
+    if spawn_all(program::AI, &ai_rights).is_none() {
         return 1;
     }
     say!("ping is done, closing endpoints to revoke every right");

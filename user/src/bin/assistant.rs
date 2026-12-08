@@ -102,6 +102,7 @@ struct Panel {
     answered: Option<u64>,
     /// Последние записи журнала службы и сколько их в последнем ответе.
     journal: [u64; ai::SHOWN],
+    names: [[u8; 16]; ai::SHOWN],
     entries: usize,
     talk: Talk,
 }
@@ -194,16 +195,24 @@ impl Panel {
         wrapped(surface, 24, top, WIDTH - 48, ANSWER_LINES, color, text);
         UI_BOLD.draw(surface, 24, 404, theme::TEXT, "Recent activity");
         let first = self.entries.saturating_sub(JOURNAL_ROWS);
-        for (row, entry) in self.journal[first..self.entries].iter().enumerate() {
-            let (task, kind, hinted, seconds) = (entry & 0xFFFF, entry >> 16 & 0xF, entry >> 20 & 1 != 0, entry >> 21 & 0x7_FFFF);
+        for (row, (entry, name)) in self.journal[first..self.entries].iter().zip(&self.names[first..]).enumerate() {
+            let (kind, hinted, seconds) = (entry >> 16 & 0xF, entry >> 20 & 1 != 0, entry >> 21 & 0x7_FFFF);
+            // Программу называем по имени; если его нет — по номеру задачи.
+            let mut task = Line::new();
+            let length = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+            let _ = match core::str::from_utf8(&name[..length]) {
+                Ok(name) if !name.is_empty() => core::fmt::write(&mut task, format_args!("{}", name)),
+                _ => core::fmt::write(&mut task, format_args!("program {}", entry & 0xFFFF)),
+            };
+            let task = task.as_str();
             let mut line = Line::new();
             let _ = core::fmt::write(&mut line, format_args!("{:02}:{:02}  ", seconds / 60, seconds % 60));
             let _ = match (kind, hinted) {
                 (ai::ASKED, _) => core::fmt::write(&mut line, format_args!("a question was sent to Claude")),
-                (_, true) => core::fmt::write(&mut line, format_args!("program {} started, got a priority hint", task)),
-                (domovoy_user::event::ACCESS_DENIED, _) => core::fmt::write(&mut line, format_args!("program {} was denied a request", task)),
-                (domovoy_user::event::TASK_KILLED, _) => core::fmt::write(&mut line, format_args!("program {} was stopped by the system", task)),
-                _ => core::fmt::write(&mut line, format_args!("program {} did something notable", task)),
+                (_, true) => core::fmt::write(&mut line, format_args!("{} started, got a priority hint", task)),
+                (domovoy_user::event::ACCESS_DENIED, _) => core::fmt::write(&mut line, format_args!("{} was denied a request", task)),
+                (domovoy_user::event::TASK_KILLED, _) => core::fmt::write(&mut line, format_args!("{} was stopped by the system", task)),
+                _ => core::fmt::write(&mut line, format_args!("{} did something notable", task)),
             };
             let quiet = hinted || kind == ai::ASKED;
             UI.draw(surface, 24, 428 + row as i32 * 22, if quiet { theme::MUTED } else { theme::ACCENT }, line.as_str());
@@ -222,7 +231,7 @@ pub fn main() -> u64 {
         return 1;
     };
     let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, last: [0; QUESTION_BYTES], last_length: 0, mail: None, asked: None };
-    let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], entries: 0, talk };
+    let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], names: [[0; 16]; ai::SHOWN], entries: 0, talk };
     let mut reported = false;
     let mut asked_service = 0;
     loop {
@@ -273,8 +282,17 @@ pub fn main() -> u64 {
             }
             if word & ai::REPLY != 0 {
                 let kind = (word >> 48 & 3) as usize;
+                if kind == ai::ENTRY as usize && word & ai::NAME_PART != 0 {
+                    // Часть имени программы к последней записи.
+                    if let Some(name) = panel.entries.checked_sub(1).map(|last| &mut panel.names[last]) {
+                        let part = (word >> 44 & 3) as usize * 5;
+                        name[part..part + 5].copy_from_slice(&word.to_le_bytes()[..5]);
+                    }
+                    continue;
+                }
                 if kind == ai::ENTRY as usize && panel.entries < ai::SHOWN {
                     panel.journal[panel.entries] = word & ai::COUNT;
+                    panel.names[panel.entries] = [0; 16];
                     panel.entries += 1;
                 }
                 if kind == ai::EVENTS as usize {

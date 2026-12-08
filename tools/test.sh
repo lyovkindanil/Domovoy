@@ -357,6 +357,11 @@ if wait_for "domovoy: boot ok" 240; then
     type_line "run hello"
     wait_for "ai service stopped answering, restarted" 30 || true
     sleep 2
+    # Журнал прозрачности ИИ лежит на зашифрованном диске: перезапущенная
+    # служба прочитала прежние записи, а оболочка показывает начало файла.
+    wait_for "\[ai\] journal: [1-9][0-9]* earlier records" 20 || true
+    type_line "cat ai.log"
+    wait_for "\[shell\] ai.log: " 20 || true
     # Окно закрыто, его программа завершилась: память окна тоже возвращена.
     type_line "mem"
     sleep 1
@@ -454,6 +459,8 @@ expected=(
     "\[assistant\] claude answered, 1[0-9]* bytes: Domovoy heard: Привет"
     "\[screen\] keyboard layout: EN"
     "\[kernel\] ai service stopped answering, restarted"
+    "\[ai\] journal: [1-9][0-9]* earlier records read from disk"
+    "\[shell\] ai.log: 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9:]* UTC [a-z]* "
     "\[screen\] quick settings opened"
     "\[screen\] quick settings closed"
     "\[screen\] window Terminal resized to 986x524"

@@ -18,6 +18,9 @@ const BUS: u64 = 0;
 const REQUESTS: u64 = 1;
 /// Программа, которая говорит с моделью по сети.
 const CONNECTOR: u64 = 2;
+/// Файловая служба и общая с ней память: там хранится журнал.
+const FILES: u64 = 3;
+const JOURNAL: u64 = 4;
 
 /// Тот, кто принимает решения. Получает событие ядра и может ответить
 /// подсказкой: какой задаче и на сколько тиков таймера дать приоритет.
@@ -38,30 +41,180 @@ impl Model for Rules {
     }
 }
 
-/// Журнал действий службы: что она заметила и что сделала. Хранятся
-/// последние записи, в том виде, в каком они уходят программам.
+/// Сколько текста журнала держим в памяти и на диске: последние записи.
+const TEXT_BYTES: usize = 4096;
+
+/// Журнал действий службы: что она заметила и что сделала. Последние записи
+/// хранятся в том виде, в каком они уходят программам, а текстом — в файле
+/// на зашифрованном диске, чтобы журнал переживал перезапуск.
 struct Journal {
     entries: [u64; 32],
+    names: [[u8; 16]; 32],
     written: usize,
+    /// Текст журнала: строка на запись, новые в конце.
+    text: [u8; TEXT_BYTES],
+    length: usize,
+    /// Общая память с файловой службой, если диск есть.
+    disk: Option<&'static mut [u8]>,
+    /// Прежний журнал уже прочитан с диска (или его нет).
+    loaded: bool,
+    /// Текст изменился после последней записи; запись сейчас идёт.
+    dirty: bool,
+    pending: bool,
+    /// Разница между временем по часам (секунды с 2000 года) и временем
+    /// работы системы; ноль, пока драйвер часов молчит.
+    clock: u64,
+}
+
+/// Дата по числу дней с 1 января 2000 года.
+fn date(mut days: u64) -> (u64, u64, u64) {
+    let mut year = 2000;
+    loop {
+        let length = if year % 4 == 0 { 366 } else { 365 };
+        if days < length {
+            break;
+        }
+        days -= length;
+        year += 1;
+    }
+    let mut lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if year % 4 == 0 {
+        lengths[1] = 29;
+    }
+    let mut month = 0;
+    while month < 11 && days >= lengths[month] {
+        days -= lengths[month];
+        month += 1;
+    }
+    (year, month as u64 + 1, days + 1)
 }
 
 impl Journal {
     fn note(&mut self, kind: u64, task: u64, hinted: bool) {
-        let seconds = time() / 100 & 0x7_FFFF;
-        self.entries[self.written % self.entries.len()] = seconds << 21 | (hinted as u64) << 20 | kind << 16 | task & 0xFFFF;
+        let uptime = time() / 100;
+        let name = task_name(BUS, task).filter(|_| kind != ai::ASKED).unwrap_or([0; 16]);
+        let slot = self.written % self.entries.len();
+        self.entries[slot] = (uptime & 0x7_FFFF) << 21 | (hinted as u64) << 20 | kind << 16 | task & 0xFFFF;
+        self.names[slot] = name;
         self.written += 1;
+        // Та же запись строкой текста — для файла на диске.
+        let mut line = Line::new();
+        let _ = if self.clock != 0 {
+            let now = self.clock + uptime;
+            let ((year, month, day), clock) = (date(now / 86400), now % 86400);
+            core::fmt::write(&mut line, format_args!("{}-{:02}-{:02} {:02}:{:02}:{:02} UTC ", year, month, day, clock / 3600, clock / 60 % 60, clock % 60))
+        } else {
+            core::fmt::write(&mut line, format_args!("uptime {:02}:{:02}:{:02} ", uptime / 3600, uptime / 60 % 60, uptime % 60))
+        };
+        let length = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+        let name = core::str::from_utf8(&name[..length]).unwrap_or("?");
+        let _ = match (kind, hinted) {
+            (ai::ASKED, _) => core::fmt::write(&mut line, format_args!("a question was sent to Claude")),
+            (_, true) => core::fmt::write(&mut line, format_args!("{} started, got a priority hint", name)),
+            (event::ACCESS_DENIED, _) => core::fmt::write(&mut line, format_args!("{} was denied a request", name)),
+            (event::TASK_KILLED, _) => core::fmt::write(&mut line, format_args!("{} was stopped by the system", name)),
+            _ => core::fmt::write(&mut line, format_args!("{} did something notable", name)),
+        };
+        self.append(line.as_str().as_bytes());
+        self.append(b"\n");
+        self.dirty = true;
+        self.save();
     }
 
-    /// Последние записи, от старых к новым.
-    fn recent(&self, count: usize) -> impl Iterator<Item = u64> + '_ {
+    /// Дописать текст в конец; если места нет, самые старые строки уходят.
+    fn append(&mut self, bytes: &[u8]) {
+        let bytes = &bytes[bytes.len().saturating_sub(TEXT_BYTES)..];
+        if self.length + bytes.len() > TEXT_BYTES {
+            let needed = self.length + bytes.len() - TEXT_BYTES;
+            let cut = self.text[needed..self.length].iter().position(|&byte| byte == b'\n').map_or(self.length, |at| needed + at + 1);
+            self.text.copy_within(cut..self.length, 0);
+            self.length -= cut;
+        }
+        self.text[self.length..self.length + bytes.len()].copy_from_slice(bytes);
+        self.length += bytes.len();
+    }
+
+    /// Положить имя файла журнала в общую память с файловой службой.
+    fn name_file(disk: &mut [u8]) {
+        disk[..files::DATA].fill(0);
+        disk[..ai::JOURNAL_FILE.len()].copy_from_slice(ai::JOURNAL_FILE.as_bytes());
+    }
+
+    /// Попросить файловую службу прочитать прежний журнал. Ответа не ждём:
+    /// он придёт в канал службы, как и всё остальное.
+    fn load(&mut self) {
+        let asked = match self.disk.as_mut() {
+            Some(disk) => {
+                Self::name_file(disk);
+                post(FILES, files::READ << 56)
+            }
+            None => false,
+        };
+        self.pending = asked;
+        self.loaded = !asked;
+    }
+
+    /// Записать журнал на диск, если есть что и предыдущая запись закончилась.
+    fn save(&mut self) {
+        if !self.dirty || self.pending || !self.loaded {
+            return;
+        }
+        let Some(disk) = self.disk.as_mut() else { return };
+        Self::name_file(disk);
+        disk[files::DATA..files::DATA + self.length].copy_from_slice(&self.text[..self.length]);
+        self.pending = post(FILES, files::WRITE << 56 | self.length as u64);
+        self.dirty = false;
+    }
+
+    /// Файловая служба ответила на чтение или запись.
+    fn on_files(&mut self, reply: u64) {
+        self.pending = false;
+        if !self.loaded {
+            self.loaded = true;
+            // Прежние записи встают перед теми, что появились с запуска.
+            let length = if reply == files::FAILED { 0 } else { (reply as usize).min(TEXT_BYTES) };
+            let mut fresh = [0u8; TEXT_BYTES];
+            let fresh_length = self.length;
+            fresh[..fresh_length].copy_from_slice(&self.text[..fresh_length]);
+            self.length = 0;
+            if let Some(disk) = self.disk.as_ref() {
+                let old = &disk[files::DATA..files::DATA + length];
+                self.text[..length].copy_from_slice(old);
+                self.length = length;
+            }
+            self.append(&fresh[..fresh_length]);
+            let lines = self.text[..length].iter().filter(|&&byte| byte == b'\n').count();
+            say!("journal: {} earlier records read from disk", lines);
+        }
+        self.save();
+    }
+
+    /// Последние записи, от старых к новым, с именами программ.
+    fn recent(&self, count: usize) -> impl Iterator<Item = (u64, [u8; 16])> + '_ {
         let count = count.min(self.written).min(self.entries.len());
-        (self.written - count..self.written).map(|index| self.entries[index % self.entries.len()])
+        (self.written - count..self.written).map(|index| (self.entries[index % self.entries.len()], self.names[index % self.entries.len()]))
     }
 }
 
+static mut JOURNAL_STORE: Journal = Journal {
+    entries: [0; 32],
+    names: [[0; 16]; 32],
+    written: 0,
+    text: [0; TEXT_BYTES],
+    length: 0,
+    disk: None,
+    loaded: false,
+    dirty: false,
+    pending: false,
+    clock: 0,
+};
+
 fn serve(mut model: impl Model) -> u64 {
     let (mut events, mut hints, mut alerts) = (0u64, 0u64, 0u64);
-    let mut journal = Journal { entries: [0; 32], written: 0 };
+    let disk = memory_map(JOURNAL).map(|start| unsafe { core::slice::from_raw_parts_mut(start, files::JOURNAL_BYTES) });
+    let journal = unsafe { &mut *(&raw mut JOURNAL_STORE) };
+    journal.disk = disk;
+    journal.load();
     loop {
         let Some(message) = receive_message(REQUESTS) else { return 1 };
         if message.word >= note::BASE {
@@ -78,6 +231,19 @@ fn serve(mut model: impl Model) -> u64 {
                 }
             }
             continue;
+        }
+        match message.badge {
+            // Ответ файловой службы на чтение или запись журнала.
+            ai::BADGE_FILES => {
+                journal.on_files(message.word);
+                continue;
+            }
+            // Драйвер часов сообщил время: секунды с 2000 года.
+            ai::BADGE_CLOCK => {
+                journal.clock = message.word.saturating_sub(time() / 100);
+                continue;
+            }
+            _ => {}
         }
         if message.word == ai::STALL {
             // Проверка сторожа: ведём себя как зависшая модель — ждём
@@ -103,8 +269,16 @@ fn serve(mut model: impl Model) -> u64 {
             for (kind, count) in [(ai::EVENTS, events), (ai::HINTS, hints), (ai::ALERTS, alerts)] {
                 post(reply, ai::REPLY | kind << 48 | count & ai::COUNT);
             }
-            for entry in journal.recent(ai::SHOWN) {
+            for (entry, name) in journal.recent(ai::SHOWN) {
                 post(reply, ai::REPLY | ai::ENTRY << 48 | entry);
+                // Имя программы идёт следом, по пять байтов в слове.
+                for (part, bytes) in name[..15].chunks(5).enumerate() {
+                    let mut word = [0u8; 8];
+                    word[..5].copy_from_slice(bytes);
+                    if bytes[0] != 0 {
+                        post(reply, ai::REPLY | ai::ENTRY << 48 | ai::NAME_PART | (part as u64) << 44 | u64::from_le_bytes(word));
+                    }
+                }
             }
         }
         drop_right(reply);

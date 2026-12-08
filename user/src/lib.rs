@@ -90,6 +90,7 @@ const SYS_POWER_OFF: u64 = 32;
 const SYS_MEMORY_UNMAP: u64 = 33;
 const SYS_MEMORY_INFO: u64 = 34;
 const SYS_EVENTS_BIND: u64 = 35;
+const SYS_TASK_NAME: u64 = 36;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -282,6 +283,17 @@ pub fn events_bind(bus: u64, endpoint: u64) -> bool {
 }
 
 /// Два права для `spawn_image`: программа получит их под номерами 0 и 1.
+/// Имя задачи по её номеру: до 16 байтов, остальное — нули. Доступно
+/// слушателю ИИ-шины; нужно для журнала действий ИИ.
+pub fn task_name(bus: u64, task: u64) -> Option<[u8; 16]> {
+    let mut name = [0u8; 16];
+    for part in 0..2 {
+        let bytes = value(syscall(SYS_TASK_NAME, bus, task, part * 8, 0))?;
+        name[part as usize * 8..][..8].copy_from_slice(&bytes.to_le_bytes());
+    }
+    Some(name)
+}
+
 pub fn two_rights(first: u64, second: u64) -> u64 {
     first | (second + 1) << 32
 }
@@ -530,6 +542,15 @@ pub mod ai {
     pub const ENTRY: u64 = 0;
     /// Сколько последних записей журнала служба присылает в ответе.
     pub const SHOWN: usize = 6;
+    /// Часть имени программы к предыдущей записи журнала: признак в бите
+    /// 47, номер части (0–2) в битах 44–45, пять байтов имени в битах 0–39.
+    pub const NAME_PART: u64 = 1 << 47;
+    /// Метки прав, по которым службе пишут файловая служба (ответы на её
+    /// запросы) и драйвер часов (секунды с 2000 года).
+    pub const BADGE_FILES: u64 = 7;
+    pub const BADGE_CLOCK: u64 = 8;
+    /// Файл журнала прозрачности на зашифрованном диске.
+    pub const JOURNAL_FILE: &str = "ai.log";
     /// Вид записи журнала «модели задан вопрос» (у событий ядра виды меньше).
     pub const ASKED: u64 = 15;
     /// Вопрос модели. Вместе со словом программа передаёт право на память
@@ -1061,6 +1082,14 @@ pub mod files {
     pub const ENTRY: u64 = 3;
     pub const EMPTY: u64 = (1 << 62) + 1;
     pub const FAILED: u64 = 1 << 62;
+    /// Клиенты службы различаются меткой права, по которому пришёл запрос:
+    /// оболочка и служба ИИ (она хранит на диске свой журнал). У каждого
+    /// своя общая память и свой канал для ответов.
+    pub const BADGE_SHELL: u64 = 1;
+    pub const BADGE_AI: u64 = 2;
+    /// Общая память службы ИИ с файловой службой: журнал невелик.
+    pub const JOURNAL_PAGES: u64 = 2;
+    pub const JOURNAL_BYTES: usize = JOURNAL_PAGES as usize * 4096;
 }
 
 /// Строка фиксированного размера для форматирования без кучи.
