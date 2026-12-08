@@ -189,7 +189,8 @@ pub fn main() -> u64 {
         return 1;
     }
     let ai_inbox = derive(ai_requests, rights::RECEIVE).unwrap_or(NONE);
-    if spawn(program::AI, [0, ai_inbox, NONE]).is_none() {
+    // Третье право службы — просьбы к программе, которая говорит с моделью.
+    if spawn(program::AI, [0, ai_inbox, derive(model_requests, rights::SEND).unwrap_or(NONE)]).is_none() {
         return 1;
     }
     say!("ping is done, closing endpoints to revoke every right");

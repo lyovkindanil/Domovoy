@@ -336,6 +336,90 @@ impl core::fmt::Write for Text<'_> {
     }
 }
 
+/// Что запомнено для вопросов от службы ИИ.
+struct Settings {
+    address: u64,
+    port: u16,
+    host: String,
+    key: String,
+    roots: Vec<u8>,
+}
+
+/// Разложить доверенные сертификаты: они лежат подряд, каждый начинается
+/// с заголовка, по которому видна его длина.
+fn split(trusted: &[u8]) -> ([&[u8]; ROOTS], usize) {
+    let mut roots: [&[u8]; ROOTS] = [&[]; ROOTS];
+    let (mut count, mut at) = (0, 0);
+    while count < ROOTS && at + 4 <= trusted.len() && trusted[at] == 0x30 && trusted[at + 1] == 0x82 {
+        let end = at + 4 + ((trusted[at + 2] as usize) << 8 | trusted[at + 3] as usize);
+        if end > trusted.len() {
+            break;
+        }
+        roots[count] = &trusted[at..end];
+        count += 1;
+        at = end;
+    }
+    (roots, count)
+}
+
+/// Вопрос от службы ИИ: он лежит в присланной памяти, туда же идёт ответ.
+fn mail(network: &mut net::Client, settings: &Option<Settings>, favourite: &mut usize, memory: u64) {
+    if memory_size(memory).is_none_or(|pages| pages < ai::mail::PAGES) {
+        return;
+    }
+    let Some(start) = memory_map(memory) else { return };
+    let shared = unsafe { core::slice::from_raw_parts_mut(start, ai::mail::BYTES) };
+    let (state, text) = ai::mail::get(shared);
+    let question = String::from(core::str::from_utf8(text).unwrap_or(""));
+    if state == ai::mail::ASKED {
+        let outcome = answer(network, settings, favourite, &question);
+        let (state, text) = match &outcome {
+            Ok(text) => (ai::mail::ANSWERED, text.as_slice()),
+            Err(text) => (ai::mail::FAILED, text.as_bytes()),
+        };
+        ai::mail::put(shared, state, text);
+    }
+    memory_unmap(memory);
+}
+
+fn answer(network: &mut net::Client, settings: &Option<Settings>, favourite: &mut usize, question: &str) -> Result<Vec<u8>, String> {
+    let Some(settings) = settings.as_ref().filter(|settings| !settings.key.is_empty()) else {
+        return Err(String::from("No access key yet. Save it in the terminal: write claude.key KEY"));
+    };
+    let mut address = settings.address;
+    if address == 0 {
+        // Адрес узла узнаём по имени.
+        let id = time() as u16 ^ 0x3C3C;
+        let mut asked = [0u8; 255];
+        let found = net::dns::question(&settings.host, id, &mut asked)
+            .and_then(|length| network.datagram(net::dns::SERVER, net::dns::PORT, &asked[..length]).and_then(|reply| net::dns::answer(reply, id)));
+        match found {
+            Some(found) => address = u32::from_be_bytes(found) as u64,
+            None => return Err(String::from("Cannot find the model's host. Is the network up?")),
+        }
+    }
+    let (roots, count) = split(&settings.roots);
+    *favourite %= count.max(1);
+    let mut text = alloc::vec![0u8; ai::mail::BYTES];
+    let outcome = secure(network, address, settings.port, &roots[..count], favourite, &settings.host, |link| ask(link, &settings.host, &settings.key, question, &mut text));
+    match outcome {
+        Ok(length) => {
+            text.truncate(length);
+            Ok(text)
+        }
+        Err(failure) if failure.step == model::STEP_REFUSED => {
+            let mut told = String::from("The model's host refused: ");
+            told.push_str(core::str::from_utf8(&text[..failure.told]).unwrap_or("?"));
+            Err(told)
+        }
+        Err(failure) => Err(String::from(match failure.step {
+            model::STEP_CONNECT => "Cannot connect to the model's host.",
+            model::STEP_HANDSHAKE => "The model's host did not prove who it is, so nothing was sent.",
+            _ => "The conversation with the model broke off.",
+        })),
+    }
+}
+
 /// Текст из общей памяти: с места `at`, не длиннее `limit`, до нуля.
 fn field(shared: &[u8], at: usize, limit: usize) -> String {
     let bytes = &shared[at..at + limit];
@@ -353,27 +437,36 @@ pub fn main() -> u64 {
     say!("ready, secure connections use TLS 1.3");
     let trusted = unsafe { &mut *(&raw mut TRUSTED) };
     let mut favourite = 0;
+    let mut settings: Option<Settings> = None;
     loop {
         let Some(message) = receive_message(REQUESTS) else { return 1 };
         let Some(reply) = message.right else { continue };
         let word = message.word;
         let kind = word >> 62;
+        if kind == model::MAIL {
+            mail(&mut network, &settings, &mut favourite, reply);
+            drop_right(reply);
+            continue;
+        }
+        if kind == model::CONFIGURE {
+            let length = ((word >> 48 & 0x3FFF) as usize).min(model::ROOTS_BYTES);
+            let host = field(shared, model::NAME_AT, model::NAME_BYTES);
+            settings = Some(Settings {
+                address: word & 0xFFFF_FFFF,
+                port: (word >> 32) as u16,
+                host: if host.is_empty() { String::from(model::HOST) } else { host },
+                key: field(shared, model::KEY_AT, model::KEY_BYTES),
+                roots: Vec::from(&shared[model::ROOTS_AT..model::ROOTS_AT + length]),
+            });
+            shared[model::KEY_AT..model::KEY_AT + model::KEY_BYTES].fill(0);
+            post(reply, model::DONE);
+            drop_right(reply);
+            continue;
+        }
         if kind == model::CHECK || kind == model::ASK {
-            // Доверенные сертификаты лежат подряд; каждый начинается с
-            // заголовка, по которому видна его длина.
             let length = ((word >> 48 & 0x3FFF) as usize).min(trusted.len());
             trusted[..length].copy_from_slice(&shared[model::ROOTS_AT..model::ROOTS_AT + length]);
-            let mut roots: [&[u8]; ROOTS] = [&[]; ROOTS];
-            let (mut count, mut at) = (0, 0);
-            while count < ROOTS && at + 4 <= length && trusted[at] == 0x30 && trusted[at + 1] == 0x82 {
-                let end = at + 4 + ((trusted[at + 2] as usize) << 8 | trusted[at + 3] as usize);
-                if end > length {
-                    break;
-                }
-                roots[count] = &trusted[at..end];
-                count += 1;
-                at = end;
-            }
+            let (roots, count) = split(&trusted[..length]);
             let host = field(shared, model::NAME_AT, model::NAME_BYTES);
             let key = field(shared, model::KEY_AT, model::KEY_BYTES);
             let question = field(shared, model::QUESTION_AT, model::QUESTION_BYTES);

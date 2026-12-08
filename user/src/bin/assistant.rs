@@ -4,6 +4,11 @@
 //! Показывает, чем занята служба ИИ: сколько событий системы она увидела,
 //! сколько подсказок дала ядру и сколько заметила отказов и сбоев. Если
 //! служба молчит, панель так и пишет — система при этом работает дальше.
+//!
+//! Здесь же можно задать вопрос модели Claude: текст набирается с
+//! клавиатуры, Enter отправляет его. Вопрос идёт службе ИИ, та передаёт его
+//! программе, которая говорит с моделью по сети; ответ приходит в общую
+//! память. Панель в это время не ждёт и продолжает показывать состояние.
 #![no_std]
 #![no_main]
 
@@ -19,10 +24,71 @@ const WINDOWS: u64 = 0;
 const AI: u64 = 1;
 
 const WIDTH: i32 = 400;
-const HEIGHT: i32 = 456;
+const HEIGHT: i32 = 560;
 const GOOD: u32 = 0x6CCB8B;
 /// Сколько тиков таймера ждём ответа, прежде чем считать, что служба молчит.
 const PATIENCE: u64 = 300;
+/// Сколько ждём ответа модели и сколько строк ответа помещается в окне.
+const MODEL_PATIENCE: u64 = 12000;
+const ANSWER_LINES: usize = 8;
+/// Сколько последних записей журнала помещается в окне.
+const JOURNAL_ROWS: usize = 4;
+const QUESTION_BYTES: usize = 240;
+
+/// Разговор с моделью: что набрано, что спрошено и что с ответом.
+struct Talk {
+    typed: [u8; QUESTION_BYTES],
+    length: usize,
+    /// Память для вопроса и ответа, общая с программой, которая говорит с
+    /// моделью, и время, когда вопрос ушёл.
+    mail: Option<&'static mut [u8]>,
+    asked: Option<u64>,
+}
+
+impl Talk {
+    fn typed(&self) -> &str {
+        core::str::from_utf8(&self.typed[..self.length]).unwrap_or("")
+    }
+
+    /// Состояние и текст ответа.
+    fn answer(&self) -> (u8, &str) {
+        match &self.mail {
+            Some(mail) => {
+                let (state, text) = ai::mail::get(mail);
+                (state, core::str::from_utf8(text).unwrap_or("The answer is not text."))
+            }
+            None => (0, ""),
+        }
+    }
+
+    /// Отправить набранный вопрос службе ИИ.
+    fn send(&mut self) {
+        if self.length == 0 || self.asked.is_some() {
+            return;
+        }
+        // Память заводим один раз и дальше пользуемся ею же.
+        if self.mail.is_none() {
+            // Право остаётся у панели до конца её работы.
+            let Some(memory) = memory_create(ai::mail::PAGES) else { return };
+            let Some(start) = memory_map(memory) else { return };
+            self.mail = Some(unsafe { core::slice::from_raw_parts_mut(start, ai::mail::BYTES) });
+            MEMORY.store(memory, core::sync::atomic::Ordering::Relaxed);
+        }
+        let memory = MEMORY.load(core::sync::atomic::Ordering::Relaxed);
+        let Some(mail) = self.mail.as_mut() else { return };
+        ai::mail::put(mail, ai::mail::ASKED, &self.typed[..self.length]);
+        if let Some(shared) = derive(memory, rights::SEND | rights::RECEIVE) {
+            post_right(AI, ai::ASK, shared);
+            drop_right(shared);
+        }
+        self.asked = Some(time());
+        self.length = 0;
+        say!("question sent to the ai service");
+    }
+}
+
+/// Право на память с вопросом и ответом.
+static MEMORY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 struct Panel {
     /// Ответы службы: события, подсказки, тревоги.
@@ -32,6 +98,40 @@ struct Panel {
     /// Последние записи журнала службы и сколько их в последнем ответе.
     journal: [u64; ai::SHOWN],
     entries: usize,
+    talk: Talk,
+}
+
+/// Написать текст с переносом по словам. Возвращает число занятых строк.
+fn wrapped(surface: &Surface, x: i32, y: i32, width: i32, lines: usize, color: u32, text: &str) -> usize {
+    let mut row = 0;
+    for paragraph in text.split('\n') {
+        let mut rest = paragraph.trim_end();
+        if rest.is_empty() {
+            continue;
+        }
+        while !rest.is_empty() && row < lines {
+            // Берём столько слов, сколько помещается в строку.
+            let mut cut = 0;
+            for (at, _) in rest.match_indices(' ').chain(core::iter::once((rest.len(), ""))) {
+                if UI.width(&rest[..at]) > width {
+                    break;
+                }
+                cut = at;
+            }
+            if cut == 0 {
+                // Слово длиннее строки: режем его по знакам.
+                cut = rest.char_indices().map(|(at, symbol)| at + symbol.len_utf8()).take_while(|&end| UI.width(&rest[..end]) <= width).last().unwrap_or(rest.len());
+            }
+            let last = row + 1 == lines && cut < rest.len();
+            UI.draw(surface, x, y + row as i32 * 20, color, &rest[..cut]);
+            if last {
+                UI.draw(surface, x + UI.width(&rest[..cut]), y + row as i32 * 20, theme::MUTED, " ...");
+            }
+            rest = rest[cut..].trim_start();
+            row += 1;
+        }
+    }
+    row
 }
 
 impl Panel {
@@ -42,38 +142,68 @@ impl Panel {
         HEADING.draw(surface, 82, 14, theme::TEXT, "Domovoy AI");
         let alive = self.answered.is_some_and(|at| time() - at < PATIENCE);
         let (state, color) = match (alive, self.answered) {
-            (true, _) => ("Active · built-in rules · on this device", GOOD),
+            (true, _) => ("Active · local rules · Claude on request", GOOD),
             (false, None) => ("Waiting for the service to answer", theme::MUTED),
             (false, Some(_)) => ("Not responding", theme::ACCENT),
         };
         UI.draw(surface, 83, 48, color, state);
-        let rows = [("Events seen", "what the system told the AI"), ("Hints given", "priority for new programs"), ("Alerts", "denied requests and crashes")];
-        for (index, (title, note)) in rows.iter().enumerate() {
-            let card = Rect::new(24, 84 + index as i32 * 58, WIDTH - 48, 50);
+        // Счётчики: события, подсказки, тревоги.
+        let cell = (WIDTH - 48 - 16) / 3;
+        for (index, title) in ["Events seen", "Hints given", "Alerts"].iter().enumerate() {
+            let card = Rect::new(24 + index as i32 * (cell + 8), 84, cell, 58);
             ui::card(surface, card);
-            ui::caption(surface, card.x + 16, card.y + 6, title, note);
             let mut number = Line::new();
             let _ = core::fmt::write(&mut number, format_args!("{}", self.counts[index]));
             let text = if self.answered.is_some() { number.as_str() } else { "-" };
-            UI_BOLD.draw(surface, card.x + card.width - 16 - UI_BOLD.width(text), card.y + 16, theme::TEXT, text);
+            UI_BOLD.draw(surface, card.x + 12, card.y + 8, theme::TEXT, text);
+            UI.draw(surface, card.x + 12, card.y + 30, theme::MUTED, title);
         }
-        UI_BOLD.draw(surface, 24, 264, theme::TEXT, "Recent activity");
-        for (row, entry) in self.journal[..self.entries].iter().enumerate() {
+        // Вопрос модели и её ответ.
+        UI_BOLD.draw(surface, 24, 158, theme::TEXT, "Ask Claude");
+        let field = Rect::new(24, 182, WIDTH - 48, 36);
+        ui::card(surface, field);
+        let typed = self.talk.typed();
+        if typed.is_empty() {
+            UI.draw(surface, field.x + 12, field.y + 9, theme::MUTED, "Type a question and press Enter");
+        } else {
+            // Длинный вопрос показываем с конца: видно то, что набирается.
+            let mut from = 0;
+            while UI.width(&typed[from..]) > field.width - 30 {
+                from += 1;
+            }
+            let end = UI.draw(surface, field.x + 12, field.y + 9, theme::TEXT, &typed[from..]);
+            surface.fill(end + 1, field.y + 9, 2, 18, theme::ACCENT);
+        }
+        let (state, text) = self.talk.answer();
+        let waiting = self.talk.asked.is_some();
+        let (color, text) = match (waiting, state) {
+            (true, _) => (theme::MUTED, "Claude is thinking. The question went out over an encrypted connection."),
+            (false, ai::mail::ANSWERED) => (theme::TEXT, text),
+            (false, ai::mail::FAILED) => (theme::ACCENT, text),
+            (false, ai::mail::ASKED) => (theme::ACCENT, "No answer came back in time."),
+            _ => (theme::MUTED, "Questions go to Claude over the network. Everything else stays on this device."),
+        };
+        wrapped(surface, 24, 230, WIDTH - 48, ANSWER_LINES, color, text);
+        UI_BOLD.draw(surface, 24, 404, theme::TEXT, "Recent activity");
+        let first = self.entries.saturating_sub(JOURNAL_ROWS);
+        for (row, entry) in self.journal[first..self.entries].iter().enumerate() {
             let (task, kind, hinted, seconds) = (entry & 0xFFFF, entry >> 16 & 0xF, entry >> 20 & 1 != 0, entry >> 21 & 0x7_FFFF);
-            let what = match (kind, hinted) {
-                (_, true) => "started, got a priority hint",
-                (domovoy_user::event::ACCESS_DENIED, _) => "was denied a request",
-                (domovoy_user::event::TASK_KILLED, _) => "was stopped by the system",
-                _ => "did something notable",
-            };
             let mut line = Line::new();
-            let _ = core::fmt::write(&mut line, format_args!("{:02}:{:02}  program {} {}", seconds / 60, seconds % 60, task, what));
-            UI.draw(surface, 24, 288 + row as i32 * 22, if hinted { theme::MUTED } else { theme::ACCENT }, line.as_str());
+            let _ = core::fmt::write(&mut line, format_args!("{:02}:{:02}  ", seconds / 60, seconds % 60));
+            let _ = match (kind, hinted) {
+                (ai::ASKED, _) => core::fmt::write(&mut line, format_args!("a question was sent to Claude")),
+                (_, true) => core::fmt::write(&mut line, format_args!("program {} started, got a priority hint", task)),
+                (domovoy_user::event::ACCESS_DENIED, _) => core::fmt::write(&mut line, format_args!("program {} was denied a request", task)),
+                (domovoy_user::event::TASK_KILLED, _) => core::fmt::write(&mut line, format_args!("program {} was stopped by the system", task)),
+                _ => core::fmt::write(&mut line, format_args!("program {} did something notable", task)),
+            };
+            let quiet = hinted || kind == ai::ASKED;
+            UI.draw(surface, 24, 428 + row as i32 * 22, if quiet { theme::MUTED } else { theme::ACCENT }, line.as_str());
         }
         if self.entries == 0 {
-            UI.draw(surface, 24, 288, theme::MUTED, "Nothing yet.");
+            UI.draw(surface, 24, 428, theme::MUTED, "Nothing yet.");
         }
-        UI.draw(surface, 24, 426, theme::MUTED, "The system keeps working if the AI stops.");
+        UI.draw(surface, 24, 528, theme::MUTED, "The system keeps working if the AI stops.");
     }
 }
 
@@ -83,19 +213,51 @@ pub fn main() -> u64 {
         say!("cannot open a window");
         return 1;
     };
-    let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], entries: 0 };
+    let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, mail: None, asked: None };
+    let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], entries: 0, talk };
     let mut reported = false;
+    let mut asked_service = 0;
     loop {
         // Вопрос службе уходит без ожидания: зависшая служба панель не держит.
-        if let Some(reply) = derive(window.events, rights::SEND) {
-            post_right(AI, ai::QUERY, reply);
-            drop_right(reply);
+        // Раз в секунду хватает; чаще перерисовываем только набираемый текст.
+        if time() - asked_service >= 100 || asked_service == 0 {
+            asked_service = time();
+            if let Some(reply) = derive(window.events, rights::SEND) {
+                post_right(AI, ai::QUERY, reply);
+                drop_right(reply);
+            }
+        }
+        // Пришёл ли ответ модели.
+        if let Some(since) = panel.talk.asked {
+            let (state, text) = panel.talk.answer();
+            let mut cut = text.len().min(72);
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let done = match state {
+                ai::mail::ANSWERED => {
+                    say!("claude answered, {} bytes: {}", text.len(), &text[..cut]);
+                    true
+                }
+                ai::mail::FAILED => {
+                    say!("claude did not answer: {}", &text[..cut]);
+                    true
+                }
+                _ if time() - since > MODEL_PATIENCE => {
+                    say!("claude did not answer in time");
+                    true
+                }
+                _ => false,
+            };
+            if done {
+                panel.talk.asked = None;
+            }
         }
         panel.draw(&window.surface);
         if !window.show() {
             return 1;
         }
-        timer(window.events, 100);
+        timer(window.events, if panel.talk.asked.is_some() { 25 } else { 100 });
         loop {
             let Some(word) = receive(window.events) else { return 1 };
             if word >= note::BASE {
@@ -124,9 +286,24 @@ pub fn main() -> u64 {
             if word & event::CLOSED != 0 {
                 return 0;
             }
-            if word & event::KEY != 0 && word as u8 == b'q' {
-                window.close();
-                return 0;
+            if word & event::KEY != 0 {
+                let talk = &mut panel.talk;
+                match word as u8 {
+                    // Esc закрывает панель.
+                    27 => {
+                        window.close();
+                        return 0;
+                    }
+                    b'\n' => talk.send(),
+                    8 => talk.length = talk.length.saturating_sub(1),
+                    key @ 32..=126 if talk.length < QUESTION_BYTES => {
+                        talk.typed[talk.length] = key;
+                        talk.length += 1;
+                    }
+                    _ => {}
+                }
+                // Набранное показываем сразу, не дожидаясь таймера.
+                break;
             }
         }
     }

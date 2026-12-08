@@ -95,6 +95,7 @@ pub fn main() -> u64 {
 
     const ENTER: u64 = 0x1C;
     const BACKSPACE: u64 = 0x0E;
+    const ESCAPE: u64 = 0x01;
     // Мышь присылает движение тремя байтами: кнопки и знаки, сдвиг по
     // горизонтали, сдвиг по вертикали.
     let mut packet = [0u64; 3];
@@ -129,6 +130,7 @@ pub fn main() -> u64 {
             let key = match code {
                 ENTER => Some(b'\n'),
                 BACKSPACE => Some(8),
+                ESCAPE => Some(27),
                 _ => symbol(code),
             };
             if let Some(key) = key {

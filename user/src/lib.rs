@@ -310,6 +310,12 @@ pub mod model {
     pub const CHECK: u64 = 1;
     /// Задать модели вопрос и вернуть её ответ.
     pub const ASK: u64 = 2;
+    /// Запомнить узел, доверенные сертификаты и ключ для вопросов, которые
+    /// приходят от службы ИИ. Адрес 0 — узнать его по имени узла.
+    pub const CONFIGURE: u64 = 3;
+    /// Вопрос от службы ИИ: вид 0, вместе со словом идёт право на память
+    /// `ai::mail`, отвечать надо в неё же.
+    pub const MAIL: u64 = 0;
     /// Узел модели Claude и её название в запросах.
     pub const HOST: &str = "api.anthropic.com";
     pub const PORT: u16 = 443;
@@ -524,6 +530,39 @@ pub mod ai {
     pub const ENTRY: u64 = 0;
     /// Сколько последних записей журнала служба присылает в ответе.
     pub const SHOWN: usize = 6;
+    /// Вид записи журнала «модели задан вопрос» (у событий ядра виды меньше).
+    pub const ASKED: u64 = 15;
+    /// Вопрос модели. Вместе со словом программа передаёт право на память
+    /// `mail`: в ней лежит вопрос, туда же придёт ответ.
+    pub const ASK: u64 = 3;
+
+    /// Память для вопроса и ответа. Первый байт — состояние, длина текста —
+    /// в байтах 4–7, сам текст — с места `TEXT_AT`.
+    pub mod mail {
+        pub const PAGES: u64 = 4;
+        pub const BYTES: usize = PAGES as usize * 4096;
+        pub const TEXT_AT: usize = 16;
+        pub const ASKED: u8 = 1;
+        pub const ANSWERED: u8 = 2;
+        pub const FAILED: u8 = 3;
+
+        /// Положить текст и выставить состояние (состояние — последним).
+        pub fn put(memory: &mut [u8], state: u8, text: &[u8]) {
+            let mut length = text.len().min(memory.len() - TEXT_AT);
+            while length < text.len() && length > 0 && text[length] & 0xC0 == 0x80 {
+                length -= 1;
+            }
+            memory[TEXT_AT..TEXT_AT + length].copy_from_slice(&text[..length]);
+            memory[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+            memory[0] = state;
+        }
+
+        /// Состояние и текст.
+        pub fn get(memory: &[u8]) -> (u8, &[u8]) {
+            let length = u32::from_le_bytes([memory[4], memory[5], memory[6], memory[7]]) as usize;
+            (memory[0], &memory[TEXT_AT..TEXT_AT + length.min(memory.len() - TEXT_AT)])
+        }
+    }
 }
 
 /// Подсказать ядру: дать задаче приоритет на указанное число тиков таймера.

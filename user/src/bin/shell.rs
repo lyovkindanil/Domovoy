@@ -132,6 +132,10 @@ impl Shell {
             Some(_) => say!("saved {} ({} bytes), encrypted on disk", name, text.len()),
             None => say!("cannot save {}", name),
         }
+        // Новый ключ сразу сообщаем программе, которая говорит с моделью.
+        if name == KEY_FILE {
+            self.configure("", false);
+        }
     }
 
     /// Запустить программу с диска. Если `passed` не `NONE`, программа
@@ -214,7 +218,7 @@ impl Shell {
             say!("usage: tls A.B.C.D PORT NAME");
             return;
         };
-        match self.model(model::CHECK, address, port, name, "", "", 2000) {
+        match self.model(model::CHECK, address, port, name, "", "", 2000, true) {
             Some((word, shared)) if word & model::DONE != 0 => {
                 let line = &shared[..(word & 0xFFF) as usize];
                 say!("tls answer: {}", core::str::from_utf8(line).unwrap_or("not text"));
@@ -251,7 +255,7 @@ impl Shell {
                 (u32::from_be_bytes(found) as u64, model::PORT, model::HOST)
             }
         };
-        match self.model(model::ASK, address, port, name, key, question, 12000) {
+        match self.model(model::ASK, address, port, name, key, question, 12000, true) {
             Some((word, shared)) if word & model::DONE != 0 => {
                 // В журнал идёт начало и конец ответа; целиком он лежит в общей памяти.
                 let answer = core::str::from_utf8(&shared[..(word & 0xFFFF) as usize]).unwrap_or("not text");
@@ -283,16 +287,38 @@ impl Shell {
         }
     }
 
+    /// Сообщить программе, которая говорит с моделью, всё нужное для
+    /// вопросов из панели Domovoy AI: доверенные сертификаты и ключ с диска.
+    /// Узел можно назвать явно (для проверок): `model A.B.C.D PORT NAME`.
+    fn configure(&mut self, arguments: &str, loud: bool) {
+        let mut parts = arguments.splitn(3, ' ');
+        let target = parts.next().and_then(Self::address).zip(parts.next().and_then(|port| port.parse::<u16>().ok())).zip(parts.next());
+        let ((address, port), name) = target.unwrap_or(((0, model::PORT), ""));
+        let mut key = [0u8; model::KEY_BYTES];
+        let length = self.request(files::READ, 0, KEY_FILE).map_or(0, |length| length as usize).min(model::KEY_BYTES - 1);
+        key[..length].copy_from_slice(&self.shared[files::DATA..files::DATA + length]);
+        let key = core::str::from_utf8(&key[..length]).unwrap_or("").trim();
+        let ready = !key.is_empty();
+        match self.model(model::CONFIGURE, address, port, name, key, "", 500, loud) {
+            Some(_) if loud || ready => say!("model service configured, access key {}", if ready { "found" } else { "missing" }),
+            _ => {}
+        }
+    }
+
     /// Передать просьбу программе, которая говорит с моделью, и дождаться
     /// ответа. Возвращает слово ответа и общую с ней память.
-    fn model(&mut self, kind: u64, address: u64, port: u16, name: &str, key: &str, question: &str, patience: u64) -> Option<(u64, &'static [u8])> {
+    fn model(&mut self, kind: u64, address: u64, port: u16, name: &str, key: &str, question: &str, patience: u64, loud: bool) -> Option<(u64, &'static [u8])> {
         let Some(buffer) = memory_map(MODEL_BUFFER) else {
-            say!("no connection to the model service");
+            if loud {
+                say!("no connection to the model service");
+            }
             return None;
         };
         let shared = unsafe { core::slice::from_raw_parts_mut(buffer, model::BUFFER_BYTES) };
         let Some(length) = self.request(files::READ, 0, AUTHORITY_FILE).map(|length| length as usize).filter(|&length| length <= model::ROOTS_BYTES) else {
-            say!("no trusted certificates on disk ({})", AUTHORITY_FILE);
+            if loud {
+                say!("no trusted certificates on disk ({})", AUTHORITY_FILE);
+            }
             return None;
         };
         shared[..model::ROOTS_AT].fill(0);
@@ -384,7 +410,7 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME, tls A.B.C.D PORT NAME, ask QUESTION"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME, tls A.B.C.D PORT NAME, ask QUESTION, model"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
@@ -401,6 +427,7 @@ impl Shell {
             "fetch" => self.fetch(rest),
             "tls" => self.secure(rest),
             "ask" => self.question(None, rest),
+            "model" => self.configure(rest, true),
             "askat" => {
                 let mut parts = rest.splitn(4, ' ');
                 let address = parts.next().and_then(Self::address);
@@ -430,6 +457,7 @@ pub fn main() -> u64 {
         Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, network, ticks };
     say!("ready, type help and press enter");
     shell.load_settings();
+    shell.configure("", false);
 
     let mut line = [0u8; 96];
     let mut length = 0;

@@ -214,9 +214,9 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[shell\] saved claude.key (10 bytes)" 30 || true
     type_line "askat 10.0.2.2 $((NET_PORT + 2)) api.domovoy.test hello model"
     wait_for "\[shell\] claude: \.\.\." 90 || true
-    # Ключ стираем, чтобы следующая проверка началась с чистого диска.
-    type_line "write claude.key"
-    wait_for "\[shell\] saved claude.key (0 bytes)" 30 || true
+    # Тот же узел назначаем для вопросов из панели Domovoy AI.
+    type_line "model 10.0.2.2 $((NET_PORT + 2)) api.domovoy.test"
+    wait_for "\[shell\] model service configured" 30 || true
     # Больше запусков, чем мест в списке задач: система должна возвращать
     # себе место и память завершённых программ.
     type_line "mem"
@@ -299,8 +299,17 @@ if wait_for "domovoy: boot ok" 240; then
     # Панель Domovoy AI спрашивает службу ИИ, чем та занята, и получает ответ.
     type_line "open assistant"
     wait_for "\[assistant\] ai service answered" 40 || true
-    monitor "sendkey q"
+    # Вопрос модели из панели: он идёт службе ИИ, от неё — программе,
+    # которая говорит с моделью по сети; ответ возвращается в окно.
+    type_line "hello from the panel"
+    wait_for "\[assistant\] claude answered" 90 || true
+    sleep 2
+    monitor "sendkey esc"
     wait_for "window Domovoy AI closed by its program" 20 || true
+    # Ключ стираем, чтобы следующая проверка началась с чистого диска.
+    # Без ключа панель объясняет, что его надо сохранить.
+    type_line "write claude.key"
+    wait_for "\[shell\] saved claude.key (0 bytes)" 30 || true
     sleep 1
     # Сторож: служба ИИ «зависает», система работает дальше, а ядро через
     # несколько секунд перезапускает службу.
@@ -397,6 +406,9 @@ expected=(
     "\[shell\] tcp answer, 3530 bytes: HTTP/1.0 200 OK"
     "\[ai\] ready, model: built-in rules"
     "\[assistant\] ai service answered"
+    "\[shell\] model service configured, access key found"
+    "\[assistant\] question sent to the ai service"
+    "\[assistant\] claude answered, 1[0-9]* bytes: Domovoy heard: hello from the panel"
     "\[kernel\] ai service stopped answering, restarted"
     "\[screen\] quick settings opened"
     "\[screen\] quick settings closed"

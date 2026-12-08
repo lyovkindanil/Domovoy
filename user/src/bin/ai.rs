@@ -16,6 +16,8 @@ use domovoy_user::*;
 /// ИИ-шина ядра и канал, куда приходят вопросы программ и уведомления шины.
 const BUS: u64 = 0;
 const REQUESTS: u64 = 1;
+/// Программа, которая говорит с моделью по сети.
+const CONNECTOR: u64 = 2;
 
 /// Тот, кто принимает решения. Получает событие ядра и может ответить
 /// подсказкой: какой задаче и на сколько тиков таймера дать приоритет.
@@ -88,6 +90,15 @@ fn serve(mut model: impl Model) -> u64 {
         }
         // Вопрос программы: отвечаем в канал, право на который она прислала.
         let Some(reply) = message.right else { continue };
+        if message.word == ai::ASK {
+            // Вопрос модели: разговор по сети долгий, поэтому его ведёт
+            // отдельная программа, а служба только передаёт память с
+            // вопросом и записывает это в журнал.
+            journal.note(ai::ASKED, 0, false);
+            post_right(CONNECTOR, model::request(model::MAIL, 0, 0, 0), reply);
+            drop_right(reply);
+            continue;
+        }
         if message.word == ai::QUERY {
             for (kind, count) in [(ai::EVENTS, events), (ai::HINTS, hints), (ai::ALERTS, alerts)] {
                 post(reply, ai::REPLY | kind << 48 | count & ai::COUNT);
