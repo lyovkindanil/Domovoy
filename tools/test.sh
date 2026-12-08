@@ -311,6 +311,7 @@ expected=(
     "\[hello\] hello from a program loaded from the encrypted disk"
     "\[hello\] my rights: none, as expected"
     "task 'hello' exited with code 0"
+    "\[net\] address 10.0.2.15 given by the network, gateway 10.0.2.2"
     "\[net\] 10.0.2.2 answered ping, the network works"
     "\[shell\] 10.0.2.2 answered in under [0-9]* ms"
     "\[disk\] virtio disk ready"

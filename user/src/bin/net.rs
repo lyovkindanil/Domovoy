@@ -40,8 +40,18 @@ const HEADER: usize = 10;
 const RECEIVE_BUFFERS: u64 = 8;
 const BUFFER: u64 = 2048;
 
-const OUR_ADDRESS: [u8; 4] = [10, 0, 2, 15];
-const GATEWAY: [u8; 4] = [10, 0, 2, 2];
+/// Адреса на случай, если сеть не выдала их сама (так устроена сеть QEMU).
+const FALLBACK_ADDRESS: [u8; 4] = [10, 0, 2, 15];
+const FALLBACK_GATEWAY: [u8; 4] = [10, 0, 2, 2];
+const EVERYONE: [u8; 4] = [255; 4];
+/// Порты, по которым выдаются адреса (DHCP), и сколько тиков ждём ответа.
+const DHCP_SERVER_PORT: u16 = 67;
+const DHCP_CLIENT_PORT: u16 = 68;
+const DHCP_TIMEOUT: u64 = 200;
+const DHCP_DISCOVER: u8 = 1;
+const DHCP_OFFER: u8 = 2;
+const DHCP_REQUEST: u8 = 3;
+const DHCP_ACK: u8 = 5;
 const BROADCAST: [u8; 6] = [0xFF; 6];
 const ETHERNET: usize = 14;
 const TYPE_ARP: [u8; 2] = [0x08, 0x06];
@@ -224,6 +234,12 @@ struct Network {
     send_memory: u64,
     mac: [u8; 6],
     gateway_mac: Option<[u8; 6]>,
+    /// Наш адрес, шлюз и сервер имён: их выдаёт сеть.
+    address: [u8; 4],
+    gateway: [u8; 4],
+    names: [u8; 4],
+    /// Идёт получение адреса: номер разговора с сервером и срок ожидания.
+    dhcp: Option<(u32, u64)>,
     ping: Option<Ping>,
     exchange: Option<Exchange>,
     shared: &'static mut [u8],
@@ -258,7 +274,7 @@ impl Network {
         let mut packet = [0u8; 28];
         packet[..8].copy_from_slice(&[0, 1, 0x08, 0x00, 6, 4, 0, if reply { 2 } else { 1 }]);
         packet[8..14].copy_from_slice(&self.mac);
-        packet[14..18].copy_from_slice(&OUR_ADDRESS);
+        packet[14..18].copy_from_slice(&self.address);
         if reply {
             packet[18..24].copy_from_slice(&to);
         }
@@ -275,7 +291,7 @@ impl Network {
         packet[6] = 0x40; // не дробить
         packet[8] = 64; // сколько узлов пакет может пройти
         packet[9] = 1; // ICMP
-        packet[12..16].copy_from_slice(&OUR_ADDRESS);
+        packet[12..16].copy_from_slice(&self.address);
         packet[16..20].copy_from_slice(&to);
         let sum = checksum(&packet[..20]);
         packet[10..12].copy_from_slice(&sum);
@@ -307,13 +323,14 @@ impl Network {
         if self.gateway_mac.is_some() {
             self.send_ping();
         } else {
-            self.send_arp(false, BROADCAST, GATEWAY);
+            self.send_arp(false, BROADCAST, self.gateway);
         }
     }
 
     /// Отправить пакет IPv4 через шлюз: заголовок и содержимое из кусков.
     fn send_ip(&mut self, protocol: u8, to: [u8; 4], parts: &[&[u8]]) {
-        let Some(gateway) = self.gateway_mac else { return };
+        // Пока адреса нет, говорить можно только со всеми сразу.
+        let Some(gateway) = (if to == EVERYONE { Some(BROADCAST) } else { self.gateway_mac }) else { return };
         let packet = unsafe { &mut *(&raw mut PACKET) };
         let mut length = 20;
         for part in parts {
@@ -326,7 +343,7 @@ impl Network {
         packet[6] = 0x40; // не дробить
         packet[8] = 64;
         packet[9] = protocol;
-        packet[12..16].copy_from_slice(&OUR_ADDRESS);
+        packet[12..16].copy_from_slice(&self.address);
         packet[16..20].copy_from_slice(&to);
         let sum = checksum(&packet[..20]);
         packet[10..12].copy_from_slice(&sum);
@@ -352,7 +369,7 @@ impl Network {
         header[20..24].copy_from_slice(&[2, 4, 0x05, 0xB4]);
         let length = ((size + data.len()) as u16).to_be_bytes();
         let pseudo = [
-            OUR_ADDRESS[0], OUR_ADDRESS[1], OUR_ADDRESS[2], OUR_ADDRESS[3],
+            self.address[0], self.address[1], self.address[2], self.address[3],
             exchange.target[0], exchange.target[1], exchange.target[2], exchange.target[3],
             0, PROTOCOL_TCP, length[0], length[1],
         ];
@@ -426,7 +443,98 @@ impl Network {
         exchange.received += kept;
     }
 
+    /// Сообщение серверу, который выдаёт адреса: ищем его (`DHCP_DISCOVER`)
+    /// или просим предложенный адрес (`DHCP_REQUEST`).
+    fn send_dhcp(&mut self, kind: u8, offered: [u8; 4], server: [u8; 4]) {
+        let Some((conversation, _)) = self.dhcp else { return };
+        let mut message = [0u8; 8 + 240 + 24];
+        message[..2].copy_from_slice(&DHCP_CLIENT_PORT.to_be_bytes());
+        message[2..4].copy_from_slice(&DHCP_SERVER_PORT.to_be_bytes());
+        let body = &mut message[8..];
+        body[..4].copy_from_slice(&[1, 1, 6, 0]); // вопрос, Ethernet, адрес карты из 6 байт
+        body[4..8].copy_from_slice(&conversation.to_be_bytes());
+        body[10] = 0x80; // ответ просим отправить всем: своего адреса у нас ещё нет
+        body[28..34].copy_from_slice(&self.mac);
+        body[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
+        // Параметры: вид сообщения; что хотим узнать (маска, шлюз, сервер имён).
+        let mut options = [0u8; 24];
+        options[..8].copy_from_slice(&[53, 1, kind, 55, 3, 1, 3, 6]);
+        let mut used = 8;
+        if kind == DHCP_REQUEST {
+            options[8..10].copy_from_slice(&[50, 4]);
+            options[10..14].copy_from_slice(&offered);
+            options[14..16].copy_from_slice(&[54, 4]);
+            options[16..20].copy_from_slice(&server);
+            used = 20;
+        }
+        options[used] = 255;
+        body[240..264].copy_from_slice(&options);
+        let length = message.len() as u16;
+        message[4..6].copy_from_slice(&length.to_be_bytes());
+        self.send_ip(PROTOCOL_UDP, EVERYONE, &[&message]);
+    }
+
+    /// Начать получение адреса от сети.
+    fn start_dhcp(&mut self) {
+        let conversation = (time() as u32).wrapping_mul(2_654_435_761) ^ u32::from_be_bytes([self.mac[2], self.mac[3], self.mac[4], self.mac[5]]);
+        self.dhcp = Some((conversation, time() + DHCP_TIMEOUT));
+        timer(INBOX, DHCP_TIMEOUT);
+        self.send_dhcp(DHCP_DISCOVER, [0; 4], [0; 4]);
+    }
+
+    /// Адрес получен (или сеть его не выдала): дальше обычная работа.
+    fn finish_dhcp(&mut self, source: &str) {
+        self.dhcp = None;
+        if self.address == [0; 4] {
+            (self.address, self.gateway) = (FALLBACK_ADDRESS, FALLBACK_GATEWAY);
+        }
+        let ([a, b, c, d], [e, f, g, h]) = (self.address, self.gateway);
+        say!("address {}.{}.{}.{} {}, gateway {}.{}.{}.{}", a, b, c, d, source, e, f, g, h);
+        // Проверка: спрашиваем шлюз.
+        self.start_ping(self.gateway, false);
+    }
+
+    /// Ответ сервера, который выдаёт адреса.
+    fn handle_dhcp(&mut self, body: &[u8]) {
+        let Some((conversation, _)) = self.dhcp else { return };
+        if body.len() < 244 || body[0] != 2 || body[4..8] != conversation.to_be_bytes() || body[28..34] != self.mac {
+            return;
+        }
+        let offered: [u8; 4] = body[16..20].try_into().unwrap_or([0; 4]);
+        let (mut kind, mut router, mut names, mut server) = (0, [0u8; 4], [0u8; 4], [0u8; 4]);
+        let mut at = 240;
+        while at + 1 < body.len() && body[at] != 255 {
+            let (option, length) = (body[at], body[at + 1] as usize);
+            let value = body.get(at + 2..at + 2 + length).unwrap_or(&[]);
+            match (option, value.len()) {
+                (0, _) => {
+                    at += 1; // заполнитель без длины
+                    continue;
+                }
+                (53, 1) => kind = value[0],
+                (3, 4..) => router.copy_from_slice(&value[..4]),
+                (6, 4..) => names.copy_from_slice(&value[..4]),
+                (54, 4) => server.copy_from_slice(value),
+                _ => {}
+            }
+            at += 2 + length;
+        }
+        if kind == DHCP_OFFER {
+            self.send_dhcp(DHCP_REQUEST, offered, server);
+        } else if kind == DHCP_ACK {
+            self.address = offered;
+            if router != [0; 4] {
+                self.gateway = router;
+            }
+            self.names = names;
+            self.finish_dhcp("given by the network");
+        }
+    }
+
     fn handle_udp(&mut self, from: [u8; 4], datagram: &[u8]) {
+        if datagram[2..4] == DHCP_CLIENT_PORT.to_be_bytes() {
+            return self.handle_dhcp(&datagram[8..]);
+        }
         let Some(exchange) = self.exchange else { return };
         let ours = !exchange.tcp && from == exchange.target && datagram[2..4] == exchange.local_port.to_be_bytes();
         if ours {
@@ -489,6 +597,9 @@ impl Network {
 
     /// Тик таймера: повторяем неподтверждённое и следим за сроками.
     fn on_timer(&mut self) {
+        if self.dhcp.is_some_and(|(_, deadline)| time() >= deadline) {
+            self.finish_dhcp("assumed, the network gave none");
+        }
         if self.ping.as_ref().is_some_and(|ping| time() >= ping.deadline) {
             self.finish_ping(false);
         }
@@ -536,9 +647,9 @@ impl Network {
         let (sender, packet) = (&frame[6..12], &frame[ETHERNET..]);
         if frame[12..14] == TYPE_ARP {
             let (asked, their_mac, their_address) = (packet[7] == 1, &packet[8..14], &packet[14..18]);
-            if asked && packet[24..28] == OUR_ADDRESS {
+            if asked && packet[24..28] == self.address && self.address != [0; 4] {
                 self.send_arp(true, their_mac.try_into().unwrap_or(BROADCAST), their_address.try_into().unwrap_or([0; 4]));
-            } else if !asked && their_address == GATEWAY {
+            } else if !asked && their_address == self.gateway {
                 self.gateway_mac = their_mac.try_into().ok();
                 if self.ping.as_ref().is_some_and(|ping| !ping.sent) {
                     self.send_ping();
@@ -547,7 +658,8 @@ impl Network {
         } else if frame[12..14] == TYPE_IPV4 && packet[0] >> 4 == 4 {
             let header = (packet[0] & 0xF) as usize * 4;
             let total = (u16::from_be_bytes([packet[2], packet[3]]) as usize).min(packet.len());
-            if packet[16..20] != OUR_ADDRESS || header < 20 || total < header + 8 {
+            let for_us = packet[16..20] == self.address || (self.dhcp.is_some() && packet[16..20] == EVERYONE);
+            if !for_us || header < 20 || total < header + 8 {
                 return;
             }
             let message = &packet[header..total];
@@ -608,6 +720,10 @@ pub fn main() -> u64 {
         send_memory,
         mac,
         gateway_mac: None,
+        address: [0; 4],
+        gateway: FALLBACK_GATEWAY,
+        names: [0; 4],
+        dhcp: None,
         ping: None,
         exchange: None,
         shared: unsafe { core::slice::from_raw_parts_mut(shared, net::BUFFER_BYTES) },
@@ -624,7 +740,7 @@ pub fn main() -> u64 {
         return 1;
     }
     say!(
-        "virtio network card ready, address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ip 10.0.2.15",
+        "virtio network card ready, address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0],
         mac[1],
         mac[2],
@@ -633,8 +749,8 @@ pub fn main() -> u64 {
         mac[5]
     );
 
-    // Проверка при запуске: спрашиваем шлюз.
-    network.start_ping(GATEWAY, false);
+    // Сначала получаем адрес у сети, затем проверяем связь со шлюзом.
+    network.start_dhcp();
 
     while let Some(word) = receive(INBOX) {
         if word >= note::BASE {
