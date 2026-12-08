@@ -41,3 +41,9 @@ Domovoy OS написана с нуля. Исключение одно — кр�
 Интерфейс использует шрифт Inter (SIL Open Font License 1.1), терминал — DejaVu Sans Mono (лицензия
 Bitstream Vera). В репозитории лежат заранее нарисованные символы этих шрифтов, подробности и тексты
 лицензий — в `assets/fonts/`.
+
+## Корневые сертификаты
+
+`assets/roots/roots.der` — открытые корневые сертификаты удостоверяющих центров (Google Trust Services,
+ISRG, DigiCert, Amazon, USERTrust), взятые из списка Mozilla через пакет ca-certificates. Это открытые
+ключи самих центров; набор пересобирается скриптом `tools/roots/make.sh`.

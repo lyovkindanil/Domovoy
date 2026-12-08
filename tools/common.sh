@@ -35,12 +35,15 @@ make_disk() {
     fi
     # Программы, которых нет в образе ядра: они лежат на диске файлами.
     # В DOMOVOY_FILES можно назвать ещё файлы в виде «имя=путь» через пробел.
+    # Если не названы, на диск идёт набор настоящих корневых сертификатов:
+    # с ним программа связи проверяет узлы в интернете.
+    local files="${DOMOVOY_FILES-ca.der=$ROOT/assets/roots/roots.der}"
     (cd "$ROOT/tools/install" && cargo run --quiet --release -- \
         "$DISK" "hello=$ROOT/user/target/x86_64-unknown-none/release/hello" \
         "about=$ROOT/user/target/x86_64-unknown-none/release/about" \
         "settings=$ROOT/user/target/x86_64-unknown-none/release/settings" \
         "assistant=$ROOT/user/target/x86_64-unknown-none/release/assistant" \
-        ${DOMOVOY_FILES:-})
+        $files)
 }
 
 # build_kernel [дополнительные аргументы cargo]
