@@ -589,6 +589,9 @@ pub mod ai {
         pub const ASKED: u8 = 1;
         pub const ANSWERED: u8 = 2;
         pub const FAILED: u8 = 3;
+        /// Знак между репликами разговора в тексте вопроса: вопрос, ответ,
+        /// вопрос… Последняя реплика — новый вопрос.
+        pub const TURN: char = '\u{1e}';
 
         /// Положить текст и выставить состояние (состояние — последним).
         pub fn put(memory: &mut [u8], state: u8, text: &[u8]) {

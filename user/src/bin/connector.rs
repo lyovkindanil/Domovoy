@@ -302,9 +302,15 @@ fn ask(link: &mut Link, name: &str, key: &str, question: &str, answer: &mut [u8]
     let mut body = String::new();
     let _ = write!(body, "{{\"model\":\"{}\",\"max_tokens\":4096,\"output_config\":{{\"effort\":\"low\"}},\"fallbacks\":\"default\",", model::NAME);
     body.push_str("\"system\":\"You are Domovoy AI, the assistant built into the Domovoy operating system. Answer briefly and in the language of the question.\",");
-    body.push_str("\"messages\":[{\"role\":\"user\",\"content\":");
-    let _ = json::quote(question, &mut body);
-    body.push_str("}]}");
+    // Вопрос может нести прежний разговор: реплики разделены знаком
+    // `ai::mail::TURN` и чередуются — человек, модель, человек.
+    body.push_str("\"messages\":[");
+    for (index, turn) in question.split(ai::mail::TURN).enumerate() {
+        let _ = write!(body, "{}{{\"role\":\"{}\",\"content\":", if index == 0 { "" } else { "," }, if index % 2 == 0 { "user" } else { "assistant" });
+        let _ = json::quote(if turn.is_empty() { " " } else { turn }, &mut body);
+        body.push('}');
+    }
+    body.push_str("]}");
     let mut request = String::new();
     let _ = write!(
         request,

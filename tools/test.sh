@@ -117,7 +117,14 @@ def answer(channel):
     elif headers.get("x-api-key") != "testkey123":
         status, reply = "401 Unauthorized", {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}
     else:
-        question = asked["messages"][0]["content"]
+        # Разговор: реплики чередуются, последняя — новый вопрос.
+        turns = asked["messages"]
+        roles = [turn["role"] for turn in turns]
+        if len(turns) % 2 == 0 or roles != ["user", "assistant"] * (len(turns) // 2) + ["user"]:
+            raise ValueError("bad turns")
+        question = turns[-1]["content"]
+        if len(turns) > 1:
+            question += " after %d turns, first: %s" % (len(turns) - 1, turns[0]["content"])
         text = "Domovoy heard: " + question + '. Quote: "ok".\n' + "Привет, домовой 🏠. " * 400 + "The END"
         status, reply = "200 OK", {"id": "msg_test", "type": "message", "role": "assistant", "model": asked["model"],
             "content": [{"type": "thinking", "thinking": "", "signature": "x"}, {"type": "text", "text": text}],
@@ -497,7 +504,8 @@ expected=(
     "\[assistant\] question sent to the ai service"
     "\[assistant\] claude answered, 1[0-9]* bytes: Domovoy heard: hello from the panel"
     "\[screen\] keyboard layout: RU"
-    "\[assistant\] claude answered, 1[0-9]* bytes: Domovoy heard: Привет"
+    "\[assistant\] question sent to the ai service, 2 earlier turns with it"
+    "\[assistant\] claude answered, 1[0-9]* bytes: Domovoy heard: Привет after 2 turns, first: hello from the panel"
     "\[screen\] keyboard layout: EN"
     "\[shell\] local-only mode is on"
     "\[shell\] claude: local-only mode is on, nothing was sent"
@@ -506,7 +514,7 @@ expected=(
     "\[screen\] ai permissions: network allowed, hints off"
     "\[kernel\] ai hints are off: the kernel refuses them"
     "\[kernel\] ai hints are allowed again, [1-9][0-9]* refused while they were off"
-    "\[assistant\] answer: showing from line 7 of [0-9]*"
+    "\[assistant\] answer: showing from line 8 of [0-9]*"
     "\[kernel\] ai service stopped answering, restarted"
     "\[ai\] journal: [1-9][0-9]* earlier records read from disk"
     "\[shell\] ai.log: 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9:]* UTC [a-z]* "

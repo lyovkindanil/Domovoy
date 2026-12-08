@@ -9,9 +9,16 @@
 //! клавиатуры, Enter отправляет его. Вопрос идёт службе ИИ, та передаёт его
 //! программе, которая говорит с моделью по сети; ответ приходит в общую
 //! память. Панель в это время не ждёт и продолжает показывать состояние.
+//!
+//! Разговор помнится, пока панель открыта: с новым вопросом модели уходят
+//! и прежние вопросы с ответами, так что можно уточнять и продолжать.
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::cell::Cell;
 use domovoy_user::draw::{corner, Rect, Surface};
 use domovoy_user::icon::{Icon, LARGE};
 use domovoy_user::screen::{event, setting, Window};
@@ -30,7 +37,11 @@ const GOOD: u32 = 0x6CCB8B;
 const PATIENCE: u64 = 300;
 /// Сколько ждём ответа модели и сколько строк ответа помещается в окне.
 const MODEL_PATIENCE: u64 = 12000;
-const ANSWER_LINES: usize = 7;
+const ANSWER_LINES: usize = 8;
+/// Сколько байтов прежнего разговора уходит модели с новым вопросом и
+/// сколько из них может занять один ответ: длинные ответы помнятся началом.
+const HISTORY_BYTES: usize = 10000;
+const REMEMBERED_ANSWER: usize = 2000;
 /// Сколько последних записей журнала помещается в окне.
 const JOURNAL_ROWS: usize = 4;
 const QUESTION_BYTES: usize = 480;
@@ -46,9 +57,14 @@ struct Talk {
     /// моделью, и время, когда вопрос ушёл.
     mail: Option<&'static mut [u8]>,
     asked: Option<u64>,
-    /// С какой строки показан ответ и сколько строк в нём всего.
-    scroll: usize,
-    total: core::cell::Cell<usize>,
+    /// Прежние вопросы и ответы: после каждой реплики стоит знак
+    /// `ai::mail::TURN`. В таком виде они и уходят модели.
+    history: Vec<u8>,
+    /// С какой строки показан разговор и сколько строк в нём всего.
+    scroll: Cell<usize>,
+    total: Cell<usize>,
+    /// Показать последний вопрос вверху окна при следующей отрисовке.
+    follow: Cell<bool>,
 }
 
 impl Talk {
@@ -81,18 +97,60 @@ impl Talk {
             MEMORY.store(memory, core::sync::atomic::Ordering::Relaxed);
         }
         let memory = MEMORY.load(core::sync::atomic::Ordering::Relaxed);
+        self.remember();
         let Some(mail) = self.mail.as_mut() else { return };
-        ai::mail::put(mail, ai::mail::ASKED, &self.typed[..self.length]);
+        let mut text = self.history.clone();
+        text.extend_from_slice(&self.typed[..self.length]);
+        ai::mail::put(mail, ai::mail::ASKED, &text);
         if let Some(shared) = derive(memory, rights::SEND | rights::RECEIVE) {
             post_right(AI, ai::ASK, shared);
             drop_right(shared);
         }
         self.asked = Some(time());
-        self.scroll = 0;
+        self.follow.set(true);
         self.last = self.typed;
         self.last_length = self.length;
         self.length = 0;
-        say!("question sent to the ai service");
+        say!("question sent to the ai service, {} earlier turns with it", self.turns());
+    }
+
+    /// Сколько прежних реплик помнится.
+    fn turns(&self) -> usize {
+        self.history.iter().filter(|&&byte| byte == ai::mail::TURN as u8).count()
+    }
+
+    /// Перенести последний вопрос и ответ на него в память разговора.
+    /// Вопросы без ответа не помнятся: модель их не видела.
+    fn remember(&mut self) {
+        let (state, answer) = self.answer();
+        if state != ai::mail::ANSWERED || self.last_length == 0 {
+            return;
+        }
+        let mut cut = answer.len().min(REMEMBERED_ANSWER);
+        while !answer.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut pair = Vec::new();
+        pair.extend_from_slice(&self.last[..self.last_length]);
+        pair.push(ai::mail::TURN as u8);
+        pair.extend(answer[..cut].bytes().map(|byte| if byte == ai::mail::TURN as u8 { b' ' } else { byte }));
+        if cut < answer.len() {
+            pair.extend_from_slice("…".as_bytes());
+        }
+        if cut == 0 {
+            pair.push(b' ');
+        }
+        pair.push(ai::mail::TURN as u8);
+        self.history.extend_from_slice(&pair);
+        self.last_length = 0;
+        // Самое старое забывается первым, парами: вопрос и ответ.
+        while self.history.len() > HISTORY_BYTES {
+            let ends = self.history.iter().enumerate().filter(|(_, &byte)| byte == ai::mail::TURN as u8).map(|(at, _)| at).nth(1);
+            match ends {
+                Some(end) => drop(self.history.drain(..=end)),
+                None => self.history.clear(),
+            }
+        }
     }
 }
 
@@ -113,9 +171,10 @@ struct Panel {
     talk: Talk,
 }
 
-/// Написать текст с переносом по словам: строки с номера `skip`, не больше
-/// `lines` штук. Возвращает, сколько строк в тексте всего.
-fn wrapped(surface: &Surface, x: i32, y: i32, width: i32, lines: usize, skip: usize, color: u32, text: &str) -> usize {
+/// Написать текст с переносом по словам. Текст начинается со строки `base`
+/// общего листа; на экран попадают строки листа с номера `skip`, не больше
+/// `lines` штук. Возвращает, сколько строк в тексте.
+fn wrapped(surface: &Surface, x: i32, y: i32, width: i32, lines: usize, skip: usize, base: usize, color: u32, text: &str) -> usize {
     let mut row = 0;
     for paragraph in text.split('\n') {
         let mut rest = paragraph.trim_end();
@@ -132,8 +191,9 @@ fn wrapped(surface: &Surface, x: i32, y: i32, width: i32, lines: usize, skip: us
                 // Слово длиннее строки: режем его по знакам.
                 cut = rest.char_indices().map(|(at, symbol)| at + symbol.len_utf8()).take_while(|&end| UI.width(&rest[..end]) <= width).last().unwrap_or(rest.len());
             }
-            if row >= skip && row < skip + lines {
-                UI.draw(surface, x, y + (row - skip) as i32 * 20, color, &rest[..cut]);
+            let sheet = base + row;
+            if sheet >= skip && sheet < skip + lines {
+                UI.draw(surface, x, y + (sheet - skip) as i32 * 20, color, &rest[..cut]);
             }
             rest = rest[cut..].trim_start();
             row += 1;
@@ -193,16 +253,38 @@ impl Panel {
             _ if self.allowed & setting::AI_NETWORK == 0 => (theme::MUTED, "Local-only mode: questions are not sent anywhere. Turn it off in Settings to ask Claude."),
             _ => (theme::MUTED, "Questions go to Claude over the network. Everything else stays on this device."),
         };
-        // Над ответом — вопрос, на который он дан.
+        // Разговор целиком: прежние вопросы и ответы, затем последний
+        // вопрос и то, что известно об ответе. Сначала считаем строки,
+        // потом рисуем те, что попали в окно.
+        let top = 230;
         let question = core::str::from_utf8(&self.talk.last[..self.talk.last_length]).unwrap_or("");
-        let top = if question.is_empty() { 230 } else { 230 + 20 * wrapped(surface, 24, 230, WIDTH - 48, 1, 0, theme::MUTED, question).min(1) as i32 + 4 };
-        let total = wrapped(surface, 24, top, WIDTH - 48 - 10, ANSWER_LINES, self.talk.scroll, color, text);
+        let sheet = |lines: usize, skip: usize| {
+            let mut row = 0;
+            let earlier = core::str::from_utf8(&self.talk.history).unwrap_or("");
+            for (index, turn) in earlier.split(ai::mail::TURN).filter(|turn| !turn.is_empty()).enumerate() {
+                let color = if index % 2 == 0 { theme::MUTED } else { theme::TEXT };
+                row += wrapped(surface, 24, top, WIDTH - 48 - 10, lines, skip, row, color, turn);
+                row += index % 2;
+            }
+            let current = row;
+            row += wrapped(surface, 24, top, WIDTH - 48 - 10, lines, skip, row, theme::MUTED, question);
+            row += wrapped(surface, 24, top, WIDTH - 48 - 10, lines, skip, row, color, text);
+            (row, current)
+        };
+        let (total, current) = sheet(0, 0);
+        let last = total.saturating_sub(ANSWER_LINES);
+        if self.talk.follow.replace(false) {
+            self.talk.scroll.set(current);
+        }
+        self.talk.scroll.set(self.talk.scroll.get().min(last));
+        let scroll = self.talk.scroll.get();
+        sheet(ANSWER_LINES, scroll);
         self.talk.total.set(total);
         if total > ANSWER_LINES {
             // Полоса справа показывает, какая часть ответа на экране.
             let track = ANSWER_LINES as i32 * 20;
             let thumb = (track * ANSWER_LINES as i32 / total as i32).max(12);
-            let offset = (track - thumb) * self.talk.scroll as i32 / (total - ANSWER_LINES) as i32;
+            let offset = (track - thumb) * scroll as i32 / (total - ANSWER_LINES) as i32;
             surface.round_fill(WIDTH - 28, top, 4, track, 2, corner::ALL, theme::CARD);
             surface.round_fill(WIDTH - 28, top + offset, 4, thumb, 2, corner::ALL, theme::MUTED);
         }
@@ -248,7 +330,7 @@ pub fn main() -> u64 {
         say!("cannot open a window");
         return 1;
     };
-    let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, last: [0; QUESTION_BYTES], last_length: 0, mail: None, asked: None, scroll: 0, total: core::cell::Cell::new(0) };
+    let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, last: [0; QUESTION_BYTES], last_length: 0, mail: None, asked: None, history: Vec::new(), scroll: Cell::new(0), total: Cell::new(0), follow: Cell::new(false) };
     let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], names: [[0; 16]; ai::SHOWN], entries: 0, allowed: setting::AI_ALL, talk };
     let mut reported = false;
     let mut asked_service = 0;
@@ -286,6 +368,7 @@ pub fn main() -> u64 {
             };
             if done {
                 panel.talk.asked = None;
+                panel.talk.follow.set(true);
             }
         }
         panel.draw(&window.surface);
@@ -346,15 +429,18 @@ pub fn main() -> u64 {
                     // Стрелки и листание двигают длинный ответ.
                     key @ (screen::key::UP | screen::key::DOWN | screen::key::PAGE_UP | screen::key::PAGE_DOWN) => {
                         let last = talk.total.get().saturating_sub(ANSWER_LINES);
-                        talk.scroll = match key {
-                            screen::key::UP => talk.scroll.saturating_sub(1),
-                            screen::key::DOWN => talk.scroll + 1,
-                            screen::key::PAGE_UP => talk.scroll.saturating_sub(ANSWER_LINES - 1),
-                            _ => talk.scroll + ANSWER_LINES - 1,
-                        }
-                        .min(last);
+                        let at = talk.scroll.get();
+                        talk.scroll.set(
+                            match key {
+                                screen::key::UP => at.saturating_sub(1),
+                                screen::key::DOWN => at + 1,
+                                screen::key::PAGE_UP => at.saturating_sub(ANSWER_LINES - 1),
+                                _ => at + ANSWER_LINES - 1,
+                            }
+                            .min(last),
+                        );
                         if key == screen::key::PAGE_UP || key == screen::key::PAGE_DOWN {
-                            say!("answer: showing from line {} of {}", talk.scroll + 1, talk.total.get());
+                            say!("answer: showing from line {} of {}", talk.scroll.get() + 1, talk.total.get());
                         }
                     }
                     '\u{8}' => {
