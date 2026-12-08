@@ -6,6 +6,7 @@
 #![no_std]
 #![no_main]
 
+use domovoy_user::screen::setting;
 use domovoy_user::*;
 
 const FILES: u64 = 0;
@@ -32,6 +33,8 @@ const MODEL: u64 = 10;
 const MODEL_BUFFER: u64 = 11;
 /// Канал, в который файловая служба присылает ответы.
 const FILES_REPLIES: u64 = 12;
+/// Право сообщать службе ИИ, что ей разрешено.
+const AI_CONTROL: u64 = 13;
 /// Файл с доверенным сертификатом: им должны быть подписаны узлы.
 const AUTHORITY_FILE: &str = "ca.der";
 /// Ключ доступа к модели Claude. Лежит только на зашифрованном диске.
@@ -48,6 +51,10 @@ struct Shell {
     network: Option<net::Client>,
     /// Собственный канал оболочки: по нему она ждёт по таймеру.
     ticks: u64,
+    /// Что разрешено Domovoy AI (биты `setting::AI_*`).
+    allowed: u64,
+    /// Узел модели, если он назван явно (для проверок): адрес, порт, имя.
+    target: Option<(u64, u16, [u8; 64], usize)>,
 }
 
 impl Shell {
@@ -80,10 +87,12 @@ impl Shell {
 
     /// Вернуть настройки, сохранённые на диске в прошлый раз.
     fn load_settings(&mut self) {
-        if self.request(files::READ, 0, SETTINGS_FILE) != Some(2) {
-            return;
-        }
+        let Some(length @ 2..=3) = self.request(files::READ, 0, SETTINGS_FILE) else { return };
         let (zone, half_day) = (self.shared[files::DATA] as u64, self.shared[files::DATA + 1] as u64 & 1);
+        // Старый файл без третьего байта: ИИ разрешено всё, как было.
+        self.allowed = if length == 3 { self.shared[files::DATA + 2] as u64 & setting::AI_ALL } else { setting::AI_ALL };
+        send(SETTINGS, screen::SETTING | setting::AI << 16 | self.allowed);
+        post(AI_CONTROL, ai::PERMISSIONS | self.allowed);
         send(SETTINGS, screen::SETTING | screen::setting::ZONE << 16 | zone);
         send(SETTINGS, screen::SETTING | screen::setting::HALF_DAY << 16 | half_day);
         say!("settings loaded from disk");
@@ -91,10 +100,22 @@ impl Shell {
 
     /// Служба экрана сообщила новые настройки: кладём их на диск.
     fn save_settings(&mut self, word: u64) {
-        self.shared[files::DATA..files::DATA + 2].copy_from_slice(&[word as u8, (word >> 8 & 1) as u8]);
-        match self.request(files::WRITE, 2, SETTINGS_FILE) {
+        let allowed = word >> 9 & setting::AI_ALL;
+        self.shared[files::DATA..files::DATA + 3].copy_from_slice(&[word as u8, (word >> 8 & 1) as u8, allowed as u8]);
+        match self.request(files::WRITE, 3, SETTINGS_FILE) {
             Some(_) => say!("settings saved"),
             None => say!("cannot save settings"),
+        }
+        if allowed != self.allowed {
+            // Разрешения ИИ изменились: сообщаем службе ИИ и программе,
+            // которая говорит с моделью по сети.
+            let network = (allowed ^ self.allowed) & setting::AI_NETWORK != 0;
+            self.allowed = allowed;
+            post(AI_CONTROL, ai::PERMISSIONS | allowed);
+            if network {
+                self.configure("", false);
+                say!("local-only mode is {}", if allowed & setting::AI_NETWORK == 0 { "on" } else { "off" });
+            }
         }
     }
 
@@ -284,6 +305,7 @@ impl Shell {
                 }
                 say!("claude refused: {}", &told[..cut]);
             }
+            Some((word, _)) if word & 0xFF == model::STEP_LOCAL => say!("claude: local-only mode is on, nothing was sent"),
             Some((word, _)) => say!("claude: failed at step {}", word & 0xF),
             None => {}
         }
@@ -295,13 +317,22 @@ impl Shell {
     fn configure(&mut self, arguments: &str, loud: bool) {
         let mut parts = arguments.splitn(3, ' ');
         let target = parts.next().and_then(Self::address).zip(parts.next().and_then(|port| port.parse::<u16>().ok())).zip(parts.next());
-        let ((address, port), name) = target.unwrap_or(((0, model::PORT), ""));
+        if let Some(((address, port), name)) = target {
+            let mut stored = [0u8; 64];
+            let length = name.len().min(63);
+            stored[..length].copy_from_slice(&name.as_bytes()[..length]);
+            self.target = Some((address, port, stored, length));
+        }
+        let (address, port, stored, length) = self.target.unwrap_or((0, model::PORT, [0; 64], 0));
+        let name = core::str::from_utf8(&stored[..length]).unwrap_or("");
+        // Режим «только локально» уходит вместе с остальным (на месте вопроса).
+        let mode = if self.allowed & setting::AI_NETWORK == 0 { "\u{1}" } else { "" };
         let mut key = [0u8; model::KEY_BYTES];
         let length = self.request(files::READ, 0, KEY_FILE).map_or(0, |length| length as usize).min(model::KEY_BYTES - 1);
         key[..length].copy_from_slice(&self.shared[files::DATA..files::DATA + length]);
         let key = core::str::from_utf8(&key[..length]).unwrap_or("").trim();
         let ready = !key.is_empty();
-        match self.model(model::CONFIGURE, address, port, name, key, "", 500, loud) {
+        match self.model(model::CONFIGURE, address, port, name, key, mode, 500, loud) {
             Some(_) if loud || ready => say!("model service configured, access key {}", if ready { "found" } else { "missing" }),
             _ => {}
         }
@@ -456,7 +487,7 @@ pub fn main() -> u64 {
     let Some(ticks) = endpoint_create() else { return 1 };
     let network = net::Client::new(NET, NET_REPLIES, NET_BUFFER);
     let mut shell =
-        Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, network, ticks };
+        Shell { shared: unsafe { core::slice::from_raw_parts_mut(buffer, files::BUFFER_BYTES) }, network, ticks, allowed: setting::AI_ALL, target: None };
     say!("ready, type help and press enter");
     shell.load_settings();
     shell.configure("", false);

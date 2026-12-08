@@ -345,6 +345,35 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[screen\] keyboard layout: EN" 20 || true
     monitor "sendkey esc"
     wait_for "window Domovoy AI closed by its program" 20 || true
+    # Режим «только локально»: переключатель в настройках запрещает ИИ сеть.
+    # Вопросы после этого никуда не уходят — ни из оболочки, ни из панели.
+    type_line "open settings"
+    sleep 4
+    monitor "sendkey n"
+    wait_for "\[shell\] local-only mode is on" 20 || true
+    monitor "sendkey q"
+    sleep 3
+    type_line "askat 10.0.2.2 $((NET_PORT + 2)) api.domovoy.test hello model"
+    wait_for "\[shell\] claude: local-only mode is on" 30 || true
+    type_line "open assistant"
+    sleep 5
+    type_line "is anyone there"
+    wait_for "\[assistant\] claude did not answer: Local-only" 30 || true
+    sleep 1
+    monitor "sendkey esc"
+    sleep 3
+    # Возвращаем сеть, затем так же выключаем и включаем подсказки ядру.
+    type_line "open settings"
+    sleep 4
+    monitor "sendkey n"
+    wait_for "\[shell\] local-only mode is off" 20 || true
+    monitor "sendkey p"
+    wait_for "ai permissions: network allowed, hints off" 20 || true
+    sleep 1
+    monitor "sendkey p"
+    sleep 2
+    monitor "sendkey q"
+    sleep 3
     # Ключ стираем, чтобы следующая проверка началась с чистого диска.
     # Без ключа панель объясняет, что его надо сохранить.
     type_line "write claude.key"
@@ -458,6 +487,11 @@ expected=(
     "\[screen\] keyboard layout: RU"
     "\[assistant\] claude answered, 1[0-9]* bytes: Domovoy heard: Привет"
     "\[screen\] keyboard layout: EN"
+    "\[shell\] local-only mode is on"
+    "\[shell\] claude: local-only mode is on, nothing was sent"
+    "\[assistant\] claude did not answer: Local-only mode is on"
+    "\[shell\] local-only mode is off"
+    "\[screen\] ai permissions: network allowed, hints off"
     "\[kernel\] ai service stopped answering, restarted"
     "\[ai\] journal: [1-9][0-9]* earlier records read from disk"
     "\[shell\] ai.log: 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9:]* UTC [a-z]* "

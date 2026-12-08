@@ -358,6 +358,8 @@ struct Settings {
     host: String,
     key: String,
     roots: Vec<u8>,
+    /// Режим «только локально»: в сеть к модели ничего не отправляем.
+    local: bool,
 }
 
 /// Разложить доверенные сертификаты: они лежат подряд, каждый начинается
@@ -398,6 +400,9 @@ fn mail(network: &mut net::Client, settings: &Option<Settings>, favourite: &mut 
 }
 
 fn answer(network: &mut net::Client, settings: &Option<Settings>, favourite: &mut usize, question: &str) -> Result<Vec<u8>, String> {
+    if settings.as_ref().is_some_and(|settings| settings.local) {
+        return Err(String::from(model::LOCAL_TEXT));
+    }
     let Some(settings) = settings.as_ref().filter(|settings| !settings.key.is_empty()) else {
         return Err(String::from("No access key yet. Save it in the terminal: write claude.key KEY"));
     };
@@ -482,9 +487,16 @@ pub fn main() -> u64 {
                 host: if host.is_empty() { String::from(model::HOST) } else { host },
                 key: field(shared, model::KEY_AT, model::KEY_BYTES),
                 roots: Vec::from(&shared[model::ROOTS_AT..model::ROOTS_AT + length]),
+                local: shared[model::MODE_AT] == 1,
             });
             shared[model::KEY_AT..model::KEY_AT + model::KEY_BYTES].fill(0);
             post(reply, model::DONE);
+            drop_right(reply);
+            continue;
+        }
+        if kind == model::ASK && settings.as_ref().is_some_and(|settings| settings.local) {
+            shared[model::KEY_AT..model::KEY_AT + model::KEY_BYTES].fill(0);
+            post(reply, model::FAILED | model::STEP_LOCAL);
             drop_right(reply);
             continue;
         }

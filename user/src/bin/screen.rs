@@ -233,6 +233,8 @@ struct Desktop {
     /// Настройки времени: часовой пояс в четвертях часа от UTC и 12-часовой вид.
     zone: i32,
     half_day: bool,
+    /// Что разрешено Domovoy AI (биты `setting::AI_*`).
+    ai: u64,
     windows: [Option<Window>; WINDOWS],
     /// Показанные окна от нижнего к верхнему. Верхнее окно — активное.
     order: [usize; WINDOWS],
@@ -425,7 +427,7 @@ impl Desktop {
     /// Отправить настройки оболочке, чтобы она сохранила их на диск.
     fn save(&self) {
         let zone = (self.zone - screen::setting::ZONE_MIN) as u64;
-        post(KEYS, screen::SAVE | (self.half_day as u64) << 8 | zone);
+        post(KEYS, screen::SAVE | self.ai << 9 | (self.half_day as u64) << 8 | zone);
     }
 
     fn toggle_menu(&mut self) {
@@ -666,7 +668,7 @@ impl Desktop {
         let badge = screen::BADGE_WINDOWS + self.opened;
         let link = derive_badged(INBOX, rights::SEND, badge);
         let free = self.windows.iter().position(|window| window.is_none());
-        let time = (self.half_day as u64) << 39 | ((self.zone - screen::setting::ZONE_MIN) as u64) << 32;
+        let time = self.ai << 48 | (self.half_day as u64) << 39 | ((self.zone - screen::setting::ZONE_MIN) as u64) << 32;
         let size = time | (self.screen.height as u64) << 16 | self.screen.width as u64;
         match (free, link) {
             (Some(index), Some(link)) if post_right(events, screen::event::OPENED | size, link) => {
@@ -782,7 +784,7 @@ impl Desktop {
     }
 
     fn set(&mut self, key: u64, value: u64) {
-        use screen::setting::{HALF_DAY, ZONE, ZONE_MAX, ZONE_MIN};
+        use screen::setting::{AI, AI_ALL, AI_HINTS, AI_NETWORK, HALF_DAY, ZONE, ZONE_MAX, ZONE_MIN};
         match key {
             ZONE if value as i32 <= ZONE_MAX - ZONE_MIN => {
                 self.zone = value as i32 + ZONE_MIN;
@@ -792,6 +794,11 @@ impl Desktop {
             HALF_DAY => {
                 self.half_day = value != 0;
                 say!("clock shows {} hours", if self.half_day { 12 } else { 24 });
+            }
+            AI => {
+                self.ai = value & AI_ALL;
+                let word = |bit| if self.ai & bit != 0 { "allowed" } else { "off" };
+                say!("ai permissions: network {}, hints {}", word(AI_NETWORK), word(AI_HINTS));
             }
             _ => return,
         }
@@ -987,6 +994,7 @@ pub fn main() -> u64 {
         clock_offset: None,
         zone: 0,
         half_day: false,
+        ai: screen::setting::AI_ALL,
         windows: [const { None }; WINDOWS],
         order: [0; WINDOWS],
         shown: 0,

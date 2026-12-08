@@ -189,6 +189,8 @@ pub fn main() -> u64 {
                         derive(model_requests, rights::SEND).unwrap_or(NONE),
                         model_shared.unwrap_or(NONE),
                         derive(files_replies, rights::RECEIVE).unwrap_or(NONE),
+                        // Право сообщать службе ИИ, что ей разрешено.
+                        derive_badged(ai_requests, rights::SEND, ai::BADGE_SHELL).unwrap_or(NONE),
                     ],
                 )
                 .is_some();

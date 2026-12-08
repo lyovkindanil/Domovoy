@@ -342,6 +342,12 @@ pub mod model {
     pub const STEP_EXCHANGE: u64 = 3;
     /// Узел ответил отказом: неверный ключ, превышен лимит и так далее.
     pub const STEP_REFUSED: u64 = 4;
+    /// Включён режим «только локально»: в сеть ничего не ушло.
+    pub const STEP_LOCAL: u64 = 5;
+    /// В просьбе `CONFIGURE` на этом месте общей памяти лежит режим:
+    /// 1 — «только локально», вопросы в сеть не отправлять.
+    pub const MODE_AT: usize = QUESTION_AT;
+    pub const LOCAL_TEXT: &str = "Local-only mode is on: nothing is sent over the network. Turn it off in Settings to ask Claude.";
 
     pub fn request(kind: u64, roots: usize, port: u16, address: u64) -> u64 {
         kind << 62 | (roots as u64) << 48 | (port as u64) << 32 | address
@@ -551,6 +557,16 @@ pub mod ai {
     pub const BADGE_CLOCK: u64 = 8;
     /// Файл журнала прозрачности на зашифрованном диске.
     pub const JOURNAL_FILE: &str = "ai.log";
+    /// Оболочка сообщает службе, что ей разрешено (биты `setting::AI_*` в
+    /// младших битах слова). Принимается только по праву с меткой оболочки.
+    pub const PERMISSIONS: u64 = 1 << 40;
+    pub const BADGE_SHELL: u64 = 9;
+    /// Слово ответа с разрешениями службы: признак в бите 46.
+    pub const MODE: u64 = 1 << 46;
+    /// Виды записей журнала: разрешения изменились (новые — на месте номера
+    /// задачи) и вопрос не отправлен, потому что сеть службе запрещена.
+    pub const PERMITTED: u64 = 14;
+    pub const BLOCKED: u64 = 13;
     /// Вид записи журнала «модели задан вопрос» (у событий ядра виды меньше).
     pub const ASKED: u64 = 15;
     /// Вопрос модели. Вместе со словом программа передаёт право на память
@@ -720,6 +736,14 @@ pub mod screen {
         pub const ZONE: u64 = 1;
         /// Время показывается в 12-часовом виде (1) или в 24-часовом (0).
         pub const HALF_DAY: u64 = 2;
+        /// Что разрешено Domovoy AI: набор битов `AI_*`. Всё, что не
+        /// разрешено, служба ИИ не делает, а запросы в сеть не уходят.
+        pub const AI: u64 = 3;
+        /// Задавать вопросы модели по сети. Без этого — режим «только локально».
+        pub const AI_NETWORK: u64 = 1;
+        /// Давать ядру подсказки о приоритете программ.
+        pub const AI_HINTS: u64 = 2;
+        pub const AI_ALL: u64 = AI_NETWORK | AI_HINTS;
         /// Границы часового пояса в четвертях часа: от UTC-12 до UTC+14.
         pub const ZONE_MIN: i32 = -48;
         pub const ZONE_MAX: i32 = 56;
@@ -730,7 +754,8 @@ pub mod screen {
     /// списке `PROGRAMS` — в младших битах.
     pub const LAUNCH: u64 = 1 << 32;
     /// Ещё одна просьба оболочке: сохранить настройки на диск. Часовой пояс
-    /// (как в `setting::ZONE`) в битах 0–7, 12-часовой вид — бит 8.
+    /// (как в `setting::ZONE`) в битах 0–7, 12-часовой вид — бит 8,
+    /// разрешения Domovoy AI — биты 9–10.
     pub const SAVE: u64 = 1 << 33;
     /// Программы с диска, которые можно запустить из меню «Пуск».
     pub const PROGRAMS: [&str; 3] = ["about", "settings", "assistant"];
@@ -790,6 +815,8 @@ pub mod screen {
         /// четвертях часа от UTC и 12-часовой вид.
         pub zone: i32,
         pub half_day: bool,
+        /// Что разрешено Domovoy AI (биты `setting::AI_*`).
+        pub ai: u64,
     }
 
     impl Request {
@@ -803,7 +830,7 @@ pub mod screen {
             let link = reply.right.filter(|_| reply.word & event::OPENED != 0)?;
             let (screen_width, screen_height) = ((reply.word & 0xFFFF) as usize, (reply.word >> 16 & 0xFFFF) as usize);
             let zone = (reply.word >> 32 & 0x7F) as i32 + setting::ZONE_MIN;
-            Some(Request { events, link, screen_width, screen_height, zone, half_day: reply.word >> 39 & 1 != 0 })
+            Some(Request { events, link, screen_width, screen_height, zone, half_day: reply.word >> 39 & 1 != 0, ai: reply.word >> 48 & setting::AI_ALL })
         }
 
         /// Задать заголовок и размер окна и показать его.

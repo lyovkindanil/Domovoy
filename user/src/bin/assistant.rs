@@ -14,7 +14,7 @@
 
 use domovoy_user::draw::{corner, Rect, Surface};
 use domovoy_user::icon::{Icon, LARGE};
-use domovoy_user::screen::{event, Window};
+use domovoy_user::screen::{event, setting, Window};
 use domovoy_user::text::{HEADING, UI, UI_BOLD};
 use domovoy_user::ui::{self, theme};
 use domovoy_user::*;
@@ -104,6 +104,8 @@ struct Panel {
     journal: [u64; ai::SHOWN],
     names: [[u8; 16]; ai::SHOWN],
     entries: usize,
+    /// Что службе разрешено (биты `setting::AI_*`).
+    allowed: u64,
     talk: Talk,
 }
 
@@ -148,6 +150,7 @@ impl Panel {
         HEADING.draw(surface, 82, 14, theme::TEXT, "Domovoy AI");
         let alive = self.answered.is_some_and(|at| time() - at < PATIENCE);
         let (state, color) = match (alive, self.answered) {
+            (true, _) if self.allowed & setting::AI_NETWORK == 0 => ("Active · local only · nothing leaves this device", GOOD),
             (true, _) => ("Active · local rules · Claude on request", GOOD),
             (false, None) => ("Waiting for the service to answer", theme::MUTED),
             (false, Some(_)) => ("Not responding", theme::ACCENT),
@@ -187,6 +190,7 @@ impl Panel {
             (false, ai::mail::ANSWERED) => (theme::TEXT, text),
             (false, ai::mail::FAILED) => (theme::ACCENT, text),
             (false, ai::mail::ASKED) => (theme::ACCENT, "No answer came back in time."),
+            _ if self.allowed & setting::AI_NETWORK == 0 => (theme::MUTED, "Local-only mode: questions are not sent anywhere. Turn it off in Settings to ask Claude."),
             _ => (theme::MUTED, "Questions go to Claude over the network. Everything else stays on this device."),
         };
         // Над ответом — вопрос, на который он дан.
@@ -209,12 +213,17 @@ impl Panel {
             let _ = core::fmt::write(&mut line, format_args!("{:02}:{:02}  ", seconds / 60, seconds % 60));
             let _ = match (kind, hinted) {
                 (ai::ASKED, _) => core::fmt::write(&mut line, format_args!("a question was sent to Claude")),
+                (ai::BLOCKED, _) => core::fmt::write(&mut line, format_args!("a question was not sent: local only")),
+                (ai::PERMITTED, _) => {
+                    let word = |bit| if entry & bit != 0 { "on" } else { "off" };
+                    core::fmt::write(&mut line, format_args!("permissions: network {}, hints {}", word(setting::AI_NETWORK), word(setting::AI_HINTS)))
+                }
                 (_, true) => core::fmt::write(&mut line, format_args!("{} started, got a priority hint", task)),
                 (domovoy_user::event::ACCESS_DENIED, _) => core::fmt::write(&mut line, format_args!("{} was denied a request", task)),
                 (domovoy_user::event::TASK_KILLED, _) => core::fmt::write(&mut line, format_args!("{} was stopped by the system", task)),
                 _ => core::fmt::write(&mut line, format_args!("{} did something notable", task)),
             };
-            let quiet = hinted || kind == ai::ASKED;
+            let quiet = hinted || kind >= ai::BLOCKED;
             UI.draw(surface, 24, 428 + row as i32 * 22, if quiet { theme::MUTED } else { theme::ACCENT }, line.as_str());
         }
         if self.entries == 0 {
@@ -231,7 +240,7 @@ pub fn main() -> u64 {
         return 1;
     };
     let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, last: [0; QUESTION_BYTES], last_length: 0, mail: None, asked: None };
-    let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], names: [[0; 16]; ai::SHOWN], entries: 0, talk };
+    let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], names: [[0; 16]; ai::SHOWN], entries: 0, allowed: setting::AI_ALL, talk };
     let mut reported = false;
     let mut asked_service = 0;
     loop {
@@ -282,6 +291,10 @@ pub fn main() -> u64 {
             }
             if word & ai::REPLY != 0 {
                 let kind = (word >> 48 & 3) as usize;
+                if kind == ai::ENTRY as usize && word & ai::MODE != 0 {
+                    panel.allowed = word & setting::AI_ALL;
+                    continue;
+                }
                 if kind == ai::ENTRY as usize && word & ai::NAME_PART != 0 {
                     // Часть имени программы к последней записи.
                     if let Some(name) = panel.entries.checked_sub(1).map(|last| &mut panel.names[last]) {
