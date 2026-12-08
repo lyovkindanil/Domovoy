@@ -28,7 +28,7 @@ FONTS = [
 SYMBOLS = (
     [chr(code) for code in range(32, 127)]
     + [chr(code) for code in range(0x410, 0x450)]
-    + list("Ёё«»—–…·×")
+    + list("Ёё«»—–…·×№„“”‘’•→°€₽")
 )
 
 

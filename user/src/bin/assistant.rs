@@ -30,15 +30,18 @@ const GOOD: u32 = 0x6CCB8B;
 const PATIENCE: u64 = 300;
 /// Сколько ждём ответа модели и сколько строк ответа помещается в окне.
 const MODEL_PATIENCE: u64 = 12000;
-const ANSWER_LINES: usize = 8;
+const ANSWER_LINES: usize = 7;
 /// Сколько последних записей журнала помещается в окне.
 const JOURNAL_ROWS: usize = 4;
-const QUESTION_BYTES: usize = 240;
+const QUESTION_BYTES: usize = 480;
 
 /// Разговор с моделью: что набрано, что спрошено и что с ответом.
 struct Talk {
     typed: [u8; QUESTION_BYTES],
     length: usize,
+    /// Последний отправленный вопрос: он виден над ответом.
+    last: [u8; QUESTION_BYTES],
+    last_length: usize,
     /// Память для вопроса и ответа, общая с программой, которая говорит с
     /// моделью, и время, когда вопрос ушёл.
     mail: Option<&'static mut [u8]>,
@@ -82,6 +85,8 @@ impl Talk {
             drop_right(shared);
         }
         self.asked = Some(time());
+        self.last = self.typed;
+        self.last_length = self.length;
         self.length = 0;
         say!("question sent to the ai service");
     }
@@ -169,7 +174,7 @@ impl Panel {
             // Длинный вопрос показываем с конца: видно то, что набирается.
             let mut from = 0;
             while UI.width(&typed[from..]) > field.width - 30 {
-                from += 1;
+                from += typed[from..].chars().next().map_or(1, char::len_utf8);
             }
             let end = UI.draw(surface, field.x + 12, field.y + 9, theme::TEXT, &typed[from..]);
             surface.fill(end + 1, field.y + 9, 2, 18, theme::ACCENT);
@@ -183,7 +188,10 @@ impl Panel {
             (false, ai::mail::ASKED) => (theme::ACCENT, "No answer came back in time."),
             _ => (theme::MUTED, "Questions go to Claude over the network. Everything else stays on this device."),
         };
-        wrapped(surface, 24, 230, WIDTH - 48, ANSWER_LINES, color, text);
+        // Над ответом — вопрос, на который он дан.
+        let question = core::str::from_utf8(&self.talk.last[..self.talk.last_length]).unwrap_or("");
+        let top = if question.is_empty() { 230 } else { 230 + 20 * wrapped(surface, 24, 230, WIDTH - 48, 1, theme::MUTED, question) as i32 + 4 };
+        wrapped(surface, 24, top, WIDTH - 48, ANSWER_LINES, color, text);
         UI_BOLD.draw(surface, 24, 404, theme::TEXT, "Recent activity");
         let first = self.entries.saturating_sub(JOURNAL_ROWS);
         for (row, entry) in self.journal[first..self.entries].iter().enumerate() {
@@ -213,7 +221,7 @@ pub fn main() -> u64 {
         say!("cannot open a window");
         return 1;
     };
-    let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, mail: None, asked: None };
+    let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, last: [0; QUESTION_BYTES], last_length: 0, mail: None, asked: None };
     let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], entries: 0, talk };
     let mut reported = false;
     let mut asked_service = 0;
@@ -288,17 +296,22 @@ pub fn main() -> u64 {
             }
             if word & event::KEY != 0 {
                 let talk = &mut panel.talk;
-                match word as u8 {
+                match char::from_u32((word & screen::SYMBOL) as u32).unwrap_or('?') {
                     // Esc закрывает панель.
-                    27 => {
+                    '\u{1b}' => {
                         window.close();
                         return 0;
                     }
-                    b'\n' => talk.send(),
-                    8 => talk.length = talk.length.saturating_sub(1),
-                    key @ 32..=126 if talk.length < QUESTION_BYTES => {
-                        talk.typed[talk.length] = key;
-                        talk.length += 1;
+                    '\n' => talk.send(),
+                    '\u{8}' => {
+                        // Знак стираем целиком, сколько бы байтов он ни занимал.
+                        talk.length = talk.length.saturating_sub(1);
+                        while talk.length > 0 && talk.typed[talk.length] & 0xC0 == 0x80 {
+                            talk.length -= 1;
+                        }
+                    }
+                    key if key >= ' ' && talk.length + key.len_utf8() <= QUESTION_BYTES => {
+                        talk.length += key.encode_utf8(&mut talk.typed[talk.length..]).len();
                     }
                     _ => {}
                 }

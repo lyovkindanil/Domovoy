@@ -223,6 +223,8 @@ struct Desktop {
     menu_open: bool,
     /// Открыта панель быстрых настроек (по щелчку на часах).
     quick_open: bool,
+    /// Выбрана русская раскладка клавиатуры.
+    russian: bool,
     /// Кнопка выключения нажата один раз и ждёт подтверждения.
     power_armed: bool,
     /// Разница между временем по часам компьютера (секунды с 2000 года) и
@@ -556,6 +558,9 @@ impl Desktop {
         self.back.round_fill(right - width, top, width, BUTTON, BUTTON_RADIUS, corner::ALL, PILL);
         UI_BOLD.draw(&self.back, right - 14 - UI_BOLD.width(first.as_str()), top + 5, TEXT, first.as_str());
         UI.draw(&self.back, right - 14 - UI.width(second.as_str()), top + 23, MUTED, second.as_str());
+        // Раскладка клавиатуры слева от часов; меняется по Alt+Shift.
+        let layout = if self.russian { "RU" } else { "EN" };
+        UI_BOLD.draw(&self.back, right - width - 16 - UI_BOLD.width(layout), top + 13, MUTED, layout);
     }
 
     /// Меню «Пуск»: закреплённые программы и пользователь.
@@ -977,6 +982,7 @@ pub fn main() -> u64 {
         wallpaper,
         menu_open: false,
         quick_open: false,
+        russian: false,
         power_armed: false,
         clock_offset: None,
         zone: 0,
@@ -1060,10 +1066,16 @@ pub fn main() -> u64 {
             desktop.on_pointer(word as u16 as i16 as i32, (word >> 16) as u16 as i16 as i32, word >> 32 & 7);
             continue;
         }
+        if word & screen::LAYOUT != 0 {
+            desktop.russian = word & 1 != 0;
+            desktop.compose(desktop.panel());
+            say!("keyboard layout: {}", if desktop.russian { "RU" } else { "EN" });
+            continue;
+        }
         // Набранный символ достаётся программе активного окна.
         let active = desktop.active();
         if active != NO_WINDOW {
-            post(desktop.window(active).events, screen::event::KEY | word & 0xFF);
+            post(desktop.window(active).events, screen::event::KEY | word & screen::SYMBOL);
         }
     }
     0

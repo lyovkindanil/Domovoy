@@ -459,7 +459,7 @@ pub fn main() -> u64 {
     shell.load_settings();
     shell.configure("", false);
 
-    let mut line = [0u8; 96];
+    let mut line = [0u8; 192];
     let mut length = 0;
     while let Some(key) = receive(KEYS) {
         if key & screen::LAUNCH != 0 {
@@ -473,8 +473,8 @@ pub fn main() -> u64 {
             shell.save_settings(key);
             continue;
         }
-        match key as u8 {
-            b'\n' => {
+        match char::from_u32(key as u32).unwrap_or('?') {
+            '\n' => {
                 let text = core::str::from_utf8(&line[..length]).unwrap_or("").trim();
                 // Ключ доступа в журнал не попадает.
                 match text.strip_prefix("write claude.key ") {
@@ -484,10 +484,15 @@ pub fn main() -> u64 {
                 shell.execute(text);
                 length = 0;
             }
-            8 => length = length.saturating_sub(1),
-            symbol if length < line.len() => {
-                line[length] = symbol;
-                length += 1;
+            '\u{8}' => {
+                // Стираем знак целиком: в UTF-8 он может занимать несколько байтов.
+                length = length.saturating_sub(1);
+                while length > 0 && line[length] & 0xC0 == 0x80 {
+                    length -= 1;
+                }
+            }
+            symbol if length + symbol.len_utf8() <= line.len() => {
+                length += symbol.encode_utf8(&mut line[length..]).len();
             }
             _ => {}
         }

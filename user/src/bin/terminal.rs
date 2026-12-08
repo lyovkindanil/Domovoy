@@ -32,29 +32,50 @@ const ROWS: usize = 64;
 
 /// Содержимое терминала: последние строки журнала и набираемая строка.
 struct Terminal {
-    lines: [[u8; COLUMNS]; ROWS],
+    lines: [[char; COLUMNS]; ROWS],
     lengths: [usize; ROWS],
     /// Номер строки, в которую сейчас идёт вывод (по кругу).
     current: usize,
-    input: [u8; COLUMNS],
+    input: [char; COLUMNS],
     input_length: usize,
+    /// Начало знака UTF-8, который пришёл ещё не целиком.
+    partial: [u8; 4],
+    partial_length: usize,
 }
 
 static mut CONTENT: Terminal =
-    Terminal { lines: [[0; COLUMNS]; ROWS], lengths: [0; ROWS], current: 0, input: [0; COLUMNS], input_length: 0 };
+    Terminal { lines: [[' '; COLUMNS]; ROWS], lengths: [0; ROWS], current: 0, input: [' '; COLUMNS], input_length: 0, partial: [0; 4], partial_length: 0 };
 
 impl Terminal {
     fn feed(&mut self, bytes: &[u8], columns: usize) {
         for &byte in bytes {
-            match byte {
-                b'\r' => {}
-                b'\n' => self.new_line(),
+            // Журнал приходит в UTF-8: собираем знак из его байтов.
+            let symbol = if byte < 0x80 {
+                self.partial_length = 0;
+                byte as char
+            } else {
+                if byte >= 0xC0 || self.partial_length == self.partial.len() {
+                    self.partial_length = 0;
+                }
+                self.partial[self.partial_length] = byte;
+                self.partial_length += 1;
+                match core::str::from_utf8(&self.partial[..self.partial_length]).ok().and_then(|text| text.chars().next()) {
+                    Some(symbol) => {
+                        self.partial_length = 0;
+                        symbol
+                    }
+                    None => continue,
+                }
+            };
+            match symbol {
+                '\r' => {}
+                '\n' => self.new_line(),
                 _ => {
                     if self.lengths[self.current] >= columns.min(COLUMNS) {
                         self.new_line();
                     }
                     let length = self.lengths[self.current];
-                    self.lines[self.current][length] = byte;
+                    self.lines[self.current][length] = symbol;
                     self.lengths[self.current] = length + 1;
                 }
             }
@@ -70,14 +91,15 @@ impl Terminal {
         for row in 0..rows {
             let line = (self.current + ROWS - (rows - 1 - row)) % ROWS;
             let text = &self.lines[line][..self.lengths[line].min(columns)];
-            let color = if text.starts_with(b"[ok]") || text.starts_with(b"domovoy: boot ok") {
+            let begins = |start: &str| text.len() >= start.len() && text.iter().zip(start.chars()).all(|(&have, want)| have == want);
+            let color = if begins("[ok]") || begins("domovoy: boot ok") {
                 GOOD
-            } else if text.starts_with(b"  [") {
+            } else if begins("  [") {
                 MUTED
             } else {
                 TEXT
             };
-            MONO.draw_bytes(surface, 16, 10 + row as i32 * CELL_HEIGHT, color, text);
+            MONO.draw_chars(surface, 16, 10 + row as i32 * CELL_HEIGHT, color, text);
         }
         self.draw_input(surface);
     }
@@ -89,7 +111,7 @@ impl Terminal {
         surface.fill(16, y, width - 32, 1, BORDER);
         let start = MONO.draw_bytes(surface, 16, y + 11, ACCENT, b"> ");
         let shown = &self.input[..self.input_length.min(columns(surface) - 3)];
-        let end = MONO.draw_bytes(surface, start, y + 11, TEXT, shown);
+        let end = MONO.draw_chars(surface, start, y + 11, TEXT, shown);
         // Курсор.
         surface.fill(end + 1, y + 11, CELL_WIDTH - 1, CELL_HEIGHT - 1, ACCENT);
         Rect::new(0, y, width, INPUT_HEIGHT)
@@ -152,11 +174,11 @@ pub fn main() -> u64 {
             continue;
         }
         // Набранное показываем в строке ввода и передаём оболочке.
-        let key = word & 0xFF;
+        let key = word & screen::SYMBOL;
         post(KEYS, key);
-        match key as u8 {
-            b'\n' => content.input_length = 0,
-            8 => content.input_length = content.input_length.saturating_sub(1),
+        match char::from_u32(key as u32).unwrap_or('?') {
+            '\n' => content.input_length = 0,
+            '\u{8}' => content.input_length = content.input_length.saturating_sub(1),
             symbol if content.input_length < COLUMNS => {
                 content.input[content.input_length] = symbol;
                 content.input_length += 1;

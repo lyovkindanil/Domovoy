@@ -304,6 +304,15 @@ if wait_for "domovoy: boot ok" 240; then
     type_line "hello from the panel"
     wait_for "\[assistant\] claude answered" 90 || true
     sleep 2
+    # Русская раскладка: Alt+Shift переключает её, Shift даёт заглавную букву.
+    monitor "sendkey alt-shift"
+    wait_for "\[screen\] keyboard layout: RU" 20 || true
+    monitor "sendkey shift-g"
+    type_line "hbdtn"
+    wait_for "\[assistant\] claude answered.*Привет" 90 || true
+    sleep 2
+    monitor "sendkey alt-shift"
+    wait_for "\[screen\] keyboard layout: EN" 20 || true
     monitor "sendkey esc"
     wait_for "window Domovoy AI closed by its program" 20 || true
     # Ключ стираем, чтобы следующая проверка началась с чистого диска.
@@ -409,6 +418,9 @@ expected=(
     "\[shell\] model service configured, access key found"
     "\[assistant\] question sent to the ai service"
     "\[assistant\] claude answered, 1[0-9]* bytes: Domovoy heard: hello from the panel"
+    "\[screen\] keyboard layout: RU"
+    "\[assistant\] claude answered, 1[0-9]* bytes: Domovoy heard: Привет"
+    "\[screen\] keyboard layout: EN"
     "\[kernel\] ai service stopped answering, restarted"
     "\[screen\] quick settings opened"
     "\[screen\] quick settings closed"

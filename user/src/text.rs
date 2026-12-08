@@ -92,7 +92,12 @@ impl Font {
         self.draw_symbols(surface, x, y, color, text.chars())
     }
 
-    /// То же для байтов ASCII (так хранится журнал системы).
+    /// То же для готового ряда символов.
+    pub fn draw_chars(&self, surface: &Surface, x: i32, y: i32, color: u32, text: &[char]) -> i32 {
+        self.draw_symbols(surface, x, y, color, text.iter().copied())
+    }
+
+    /// То же для байтов ASCII.
     pub fn draw_bytes(&self, surface: &Surface, x: i32, y: i32, color: u32, text: &[u8]) -> i32 {
         self.draw_symbols(surface, x, y, color, text.iter().map(|&byte| byte as char))
     }

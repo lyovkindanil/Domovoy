@@ -53,14 +53,21 @@ fn command(code: u64) {
     port_write(PORTS, CONTROL, 1, code);
 }
 
-/// Перевести код клавиши (набор 1) в символ.
-fn symbol(code: u64) -> Option<u8> {
-    const ROWS: [(u64, &[u8]); 4] =
-        [(0x02, b"1234567890-="), (0x10, b"qwertyuiop"), (0x1E, b"asdfghjkl"), (0x2C, b"zxcvbnm,.")];
-    if code == 0x39 {
-        return Some(b' ');
-    }
-    ROWS.iter().find_map(|&(first, keys)| keys.get(code.checked_sub(first)? as usize).copied())
+/// Перевести код клавиши (набор 1) в символ с учётом раскладки и Shift.
+/// Раскладки две: латинская и русская, как на обычной клавиатуре.
+fn symbol(code: u64, russian: bool, shift: bool) -> Option<char> {
+    // Ряды клавиш: код первой клавиши и символы в четырёх вариантах —
+    // латинские, латинские с Shift, русские, русские с Shift.
+    const ROWS: [(u64, [&str; 4]); 6] = [
+        (0x02, ["1234567890-=", "!@#$%^&*()_+", "1234567890-=", "!\"№;%:?*()_+"]),
+        (0x10, ["qwertyuiop[]", "QWERTYUIOP{}", "йцукенгшщзхъ", "ЙЦУКЕНГШЩЗХЪ"]),
+        (0x1E, ["asdfghjkl;'`", "ASDFGHJKL:\"~", "фывапролджэё", "ФЫВАПРОЛДЖЭЁ"]),
+        (0x2B, ["\\zxcvbnm,./", "|ZXCVBNM<>?", "\\ячсмитьбю.", "/ЯЧСМИТЬБЮ,"]),
+        (0x39, [" ", " ", " ", " "]),
+        (0x0F, ["\t", "\t", "\t", "\t"]),
+    ];
+    let variant = (russian as usize) * 2 + shift as usize;
+    ROWS.iter().find_map(|&(first, keys)| keys[variant].chars().nth(code.checked_sub(first)? as usize))
 }
 
 #[no_mangle]
@@ -101,6 +108,8 @@ pub fn main() -> u64 {
     let mut packet = [0u64; 3];
     let mut filled = 0;
     let mut buttons = 0;
+    // Зажатые Shift и Alt и выбранная раскладка. Alt+Shift её переключает.
+    let (mut shift, mut alt, mut russian) = (false, false, false);
     while receive(signals).is_some() {
         let (mut moved_x, mut moved_y, mut changed) = (0i64, 0i64, false);
         loop {
@@ -127,11 +136,28 @@ pub fn main() -> u64 {
                 continue;
             }
             // Коды отпускания клавиш и служебные ответы символов не дают.
+            const SHIFTS: [u64; 2] = [0x2A, 0x36];
+            const ALT: u64 = 0x38;
+            let pressed = code & 0x80 == 0;
+            let base = code & 0x7F;
+            if SHIFTS.contains(&base) || base == ALT {
+                let both_before = shift && alt;
+                if base == ALT {
+                    alt = pressed;
+                } else {
+                    shift = pressed;
+                }
+                if shift && alt && !both_before {
+                    russian = !russian;
+                    send(KEYS, screen::LAYOUT | russian as u64);
+                }
+                continue;
+            }
             let key = match code {
-                ENTER => Some(b'\n'),
-                BACKSPACE => Some(8),
-                ESCAPE => Some(27),
-                _ => symbol(code),
+                ENTER => Some('\n'),
+                BACKSPACE => Some('\u{8}'),
+                ESCAPE => Some('\u{1b}'),
+                _ => symbol(code, russian, shift),
             };
             if let Some(key) = key {
                 if !send(KEYS, key as u64) {
