@@ -91,6 +91,7 @@ const SYS_MEMORY_UNMAP: u64 = 33;
 const SYS_MEMORY_INFO: u64 = 34;
 const SYS_EVENTS_BIND: u64 = 35;
 const SYS_TASK_NAME: u64 = 36;
+const SYS_HINTS_ALLOW: u64 = 37;
 
 /// Память для обмена с устройством видна по адресу `DEVICE_MEMORY_BASE + физический адрес`.
 pub const DEVICE_MEMORY_BASE: u64 = 0x90_0000_0000;
@@ -283,6 +284,12 @@ pub fn events_bind(bus: u64, endpoint: u64) -> bool {
 }
 
 /// Два права для `spawn_image`: программа получит их под номерами 0 и 1.
+/// Разрешить или запретить ядру принимать подсказки ИИ. Нужно право
+/// управлять ИИ-шиной.
+pub fn hints_allow(bus: u64, allow: bool) -> bool {
+    syscall(SYS_HINTS_ALLOW, bus, allow as u64, 0, 0).0 == 0
+}
+
 /// Имя задачи по её номеру: до 16 байтов, остальное — нули. Доступно
 /// слушателю ИИ-шины; нужно для журнала действий ИИ.
 pub fn task_name(bus: u64, task: u64) -> Option<[u8; 16]> {
@@ -704,6 +711,13 @@ pub mod screen {
     /// вертикали в битах 16–31 (оба со знаком, вниз — плюс), кнопки в 32–34.
     /// Слова без признаков от драйвера — набранные символы.
     pub const POINTER: u64 = 1 << 40;
+    /// Клавиши без своего знака приходят служебными кодами.
+    pub mod key {
+        pub const UP: char = '\u{11}';
+        pub const DOWN: char = '\u{12}';
+        pub const PAGE_UP: char = '\u{13}';
+        pub const PAGE_DOWN: char = '\u{14}';
+    }
     /// Драйвер клавиатуры сообщает, что раскладка сменилась: 0 — латинская,
     /// 1 — русская. Набранный символ приходит своим кодом в Юникоде.
     pub const LAYOUT: u64 = 1 << 39;

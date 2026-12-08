@@ -244,9 +244,9 @@ fn serve(mut model: impl Model) -> u64 {
                 events += 1;
                 let alert = kind == event::ACCESS_DENIED || kind == event::TASK_KILLED;
                 alerts += alert as u64;
-                // Подсказки ядру — только если они разрешены.
-                let advice = model.advise(kind, task).filter(|_| allowed & setting::AI_HINTS != 0);
-                let hinted = advice.is_some_and(|(target, ticks)| hint_boost(BUS, target, ticks));
+                // Если пользователь запретил подсказки, ядро их не примет:
+                // служба за этим не следит, запрет держит само ядро.
+                let hinted = model.advise(kind, task).is_some_and(|(target, ticks)| hint_boost(BUS, target, ticks));
                 hints += hinted as u64;
                 // В журнал идёт всё, что служба сделала или сочла тревожным.
                 if alert || hinted {

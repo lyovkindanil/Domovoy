@@ -68,6 +68,7 @@ const SYSCALL_MEMORY_UNMAP: u64 = 33;
 const SYSCALL_MEMORY_INFO: u64 = 34;
 const SYSCALL_EVENTS_BIND: u64 = 35;
 const SYSCALL_TASK_NAME: u64 = 36;
+const SYSCALL_HINTS_ALLOW: u64 = 37;
 /// Сколько сообщений, отправленных без ожидания, может лежать в канале.
 const POST_QUEUE_LENGTH: usize = 64;
 const SYSCALL_INTERRUPT_DONE: u64 = 21;
@@ -198,7 +199,9 @@ pub struct Right {
 }
 
 impl Right {
-    pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
+    /// Слушать шину — RECEIVE, давать подсказки — SEND, разрешать и
+    /// запрещать подсказки — MANAGE. init раздаёт эти части разным программам.
+    pub const AI_BUS: Right = Right { object: Object::AiBus, allowed: RIGHT_SEND | RIGHT_RECEIVE | RIGHT_MANAGE, badge: 0 };
     pub const LOG: Right = Right { object: Object::Log, allowed: RIGHT_RECEIVE, badge: 0 };
     pub const POWER: Right = Right { object: Object::Power, allowed: RIGHT_SEND, badge: 0 };
     pub const SCREEN: Right = Right { object: Object::Screen, allowed: RIGHT_SEND | RIGHT_RECEIVE, badge: 0 };
@@ -307,6 +310,10 @@ pub struct Kernel {
     pub events_dropped: u64,
     pub hints_accepted: u64,
     pub hints_rejected: u64,
+    /// Пользователь разрешил ИИ давать подсказки; сколько подсказок
+    /// отклонено, пока они были запрещены.
+    hints_allowed: bool,
+    hints_refused: u64,
     pub boosted_picks: u64,
     /// Прерывания устройств, пришедшие, пока драйвер был занят.
     pending_interrupts: [u64; DEVICE_LINES],
@@ -382,6 +389,8 @@ pub fn init(log: Log) {
         events_dropped: 0,
         hints_accepted: 0,
         hints_rejected: 0,
+        hints_allowed: true,
+        hints_refused: 0,
         boosted_picks: 0,
         pending_interrupts: [0; DEVICE_LINES],
         claimed_lines: [false; DEVICE_LINES],
@@ -869,6 +878,7 @@ impl Kernel {
             SYSCALL_LOG_BIND => self.syscall_log_bind(trap),
             SYSCALL_EVENTS_BIND => self.syscall_events_bind(trap),
             SYSCALL_TASK_NAME => self.syscall_task_name(trap),
+            SYSCALL_HINTS_ALLOW => self.syscall_hints_allow(trap),
             SYSCALL_LOG_READ => self.syscall_log_read(trap),
             SYSCALL_TIME => {
                 trap.rax = 0;
@@ -1214,6 +1224,13 @@ impl Kernel {
             trap.rax = DENIED;
             return;
         }
+        if !self.hints_allowed {
+            // Пользователь запретил подсказки: ядро их не принимает, что бы
+            // ни делала служба ИИ.
+            self.hints_refused += 1;
+            trap.rax = DENIED;
+            return;
+        }
         let (target, ticks) = (trap.rsi as usize, trap.rdx);
         let acceptable = target >= self.cpus
             && ticks <= MAX_BOOST_TICKS
@@ -1226,6 +1243,26 @@ impl Kernel {
             self.hints_rejected += 1;
             trap.rax = DENIED;
         }
+    }
+
+    /// Разрешить или запретить подсказки ИИ. Нужно право управлять шиной:
+    /// оно у оболочки, которая хранит настройки пользователя, а не у службы ИИ.
+    fn syscall_hints_allow(&mut self, trap: &mut TrapFrame) {
+        if !matches!(self.right(trap.rdi, RIGHT_MANAGE), Ok(Object::AiBus)) {
+            trap.rax = DENIED;
+            return;
+        }
+        let allow = trap.rsi != 0;
+        if allow != self.hints_allowed {
+            self.hints_allowed = allow;
+            let _ = if allow {
+                writeln!(self.log, "[kernel] ai hints are allowed again, {} refused while they were off", self.hints_refused)
+            } else {
+                writeln!(self.log, "[kernel] ai hints are off: the kernel refuses them")
+            };
+            self.announce_log();
+        }
+        trap.rax = 0;
     }
 
     fn finish(trap: &mut TrapFrame, result: Option<u64>) {

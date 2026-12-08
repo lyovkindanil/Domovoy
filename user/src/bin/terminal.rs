@@ -179,7 +179,7 @@ pub fn main() -> u64 {
         match char::from_u32(key as u32).unwrap_or('?') {
             '\n' => content.input_length = 0,
             '\u{8}' => content.input_length = content.input_length.saturating_sub(1),
-            symbol if content.input_length < COLUMNS => {
+            symbol if symbol >= ' ' && content.input_length < COLUMNS => {
                 content.input[content.input_length] = symbol;
                 content.input_length += 1;
             }

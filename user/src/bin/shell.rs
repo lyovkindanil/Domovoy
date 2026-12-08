@@ -35,6 +35,8 @@ const MODEL_BUFFER: u64 = 11;
 const FILES_REPLIES: u64 = 12;
 /// Право сообщать службе ИИ, что ей разрешено.
 const AI_CONTROL: u64 = 13;
+/// Право разрешать и запрещать ядру подсказки ИИ.
+const AI_BUS: u64 = 14;
 /// Файл с доверенным сертификатом: им должны быть подписаны узлы.
 const AUTHORITY_FILE: &str = "ca.der";
 /// Ключ доступа к модели Claude. Лежит только на зашифрованном диске.
@@ -93,6 +95,7 @@ impl Shell {
         self.allowed = if length == 3 { self.shared[files::DATA + 2] as u64 & setting::AI_ALL } else { setting::AI_ALL };
         send(SETTINGS, screen::SETTING | setting::AI << 16 | self.allowed);
         post(AI_CONTROL, ai::PERMISSIONS | self.allowed);
+        hints_allow(AI_BUS, self.allowed & setting::AI_HINTS != 0);
         send(SETTINGS, screen::SETTING | screen::setting::ZONE << 16 | zone);
         send(SETTINGS, screen::SETTING | screen::setting::HALF_DAY << 16 | half_day);
         say!("settings loaded from disk");
@@ -112,6 +115,8 @@ impl Shell {
             let network = (allowed ^ self.allowed) & setting::AI_NETWORK != 0;
             self.allowed = allowed;
             post(AI_CONTROL, ai::PERMISSIONS | allowed);
+            // Запрет подсказок соблюдает само ядро.
+            hints_allow(AI_BUS, allowed & setting::AI_HINTS != 0);
             if network {
                 self.configure("", false);
                 say!("local-only mode is {}", if allowed & setting::AI_NETWORK == 0 { "on" } else { "off" });
@@ -524,7 +529,7 @@ pub fn main() -> u64 {
                     length -= 1;
                 }
             }
-            symbol if length + symbol.len_utf8() <= line.len() => {
+            symbol if symbol >= ' ' && length + symbol.len_utf8() <= line.len() => {
                 length += symbol.encode_utf8(&mut line[length..]).len();
             }
             _ => {}

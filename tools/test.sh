@@ -334,6 +334,9 @@ if wait_for "domovoy: boot ok" 240; then
     type_line "hello from the panel"
     wait_for "\[assistant\] claude answered" 90 || true
     sleep 2
+    # Длинный ответ листается клавишами.
+    monitor "sendkey pgdn"
+    wait_for "\[assistant\] answer: showing from line" 20 || true
     # Русская раскладка: Alt+Shift переключает её, Shift даёт заглавную букву.
     monitor "sendkey alt-shift"
     wait_for "\[screen\] keyboard layout: RU" 20 || true
@@ -370,8 +373,17 @@ if wait_for "domovoy: boot ok" 240; then
     monitor "sendkey p"
     wait_for "ai permissions: network allowed, hints off" 20 || true
     sleep 1
+    monitor "sendkey q"
+    sleep 3
+    # Подсказки запрещены: служба ИИ попробует ускорить новую программу, но
+    # ядро откажет ей и посчитает отказ.
+    type_line "run hello"
+    wait_for "\[kernel\] ai hints are off" 20 || true
+    sleep 3
+    type_line "open settings"
+    sleep 4
     monitor "sendkey p"
-    sleep 2
+    wait_for "\[kernel\] ai hints are allowed again" 20 || true
     monitor "sendkey q"
     sleep 3
     # Ключ стираем, чтобы следующая проверка началась с чистого диска.
@@ -492,6 +504,9 @@ expected=(
     "\[assistant\] claude did not answer: Local-only mode is on"
     "\[shell\] local-only mode is off"
     "\[screen\] ai permissions: network allowed, hints off"
+    "\[kernel\] ai hints are off: the kernel refuses them"
+    "\[kernel\] ai hints are allowed again, [1-9][0-9]* refused while they were off"
+    "\[assistant\] answer: showing from line 7 of [0-9]*"
     "\[kernel\] ai service stopped answering, restarted"
     "\[ai\] journal: [1-9][0-9]* earlier records read from disk"
     "\[shell\] ai.log: 20[0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9:]* UTC [a-z]* "

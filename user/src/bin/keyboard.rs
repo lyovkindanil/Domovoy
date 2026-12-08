@@ -157,6 +157,11 @@ pub fn main() -> u64 {
                 ENTER => Some('\n'),
                 BACKSPACE => Some('\u{8}'),
                 ESCAPE => Some('\u{1b}'),
+                // Стрелки и листание страниц.
+                0x48 => Some(screen::key::UP),
+                0x50 => Some(screen::key::DOWN),
+                0x49 => Some(screen::key::PAGE_UP),
+                0x51 => Some(screen::key::PAGE_DOWN),
                 _ => symbol(code, russian, shift),
             };
             if let Some(key) = key {

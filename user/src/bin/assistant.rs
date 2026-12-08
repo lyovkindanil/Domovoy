@@ -46,6 +46,9 @@ struct Talk {
     /// моделью, и время, когда вопрос ушёл.
     mail: Option<&'static mut [u8]>,
     asked: Option<u64>,
+    /// С какой строки показан ответ и сколько строк в нём всего.
+    scroll: usize,
+    total: core::cell::Cell<usize>,
 }
 
 impl Talk {
@@ -85,6 +88,7 @@ impl Talk {
             drop_right(shared);
         }
         self.asked = Some(time());
+        self.scroll = 0;
         self.last = self.typed;
         self.last_length = self.length;
         self.length = 0;
@@ -109,15 +113,13 @@ struct Panel {
     talk: Talk,
 }
 
-/// Написать текст с переносом по словам. Возвращает число занятых строк.
-fn wrapped(surface: &Surface, x: i32, y: i32, width: i32, lines: usize, color: u32, text: &str) -> usize {
+/// Написать текст с переносом по словам: строки с номера `skip`, не больше
+/// `lines` штук. Возвращает, сколько строк в тексте всего.
+fn wrapped(surface: &Surface, x: i32, y: i32, width: i32, lines: usize, skip: usize, color: u32, text: &str) -> usize {
     let mut row = 0;
     for paragraph in text.split('\n') {
         let mut rest = paragraph.trim_end();
-        if rest.is_empty() {
-            continue;
-        }
-        while !rest.is_empty() && row < lines {
+        while !rest.is_empty() {
             // Берём столько слов, сколько помещается в строку.
             let mut cut = 0;
             for (at, _) in rest.match_indices(' ').chain(core::iter::once((rest.len(), ""))) {
@@ -130,10 +132,8 @@ fn wrapped(surface: &Surface, x: i32, y: i32, width: i32, lines: usize, color: u
                 // Слово длиннее строки: режем его по знакам.
                 cut = rest.char_indices().map(|(at, symbol)| at + symbol.len_utf8()).take_while(|&end| UI.width(&rest[..end]) <= width).last().unwrap_or(rest.len());
             }
-            let last = row + 1 == lines && cut < rest.len();
-            UI.draw(surface, x, y + row as i32 * 20, color, &rest[..cut]);
-            if last {
-                UI.draw(surface, x + UI.width(&rest[..cut]), y + row as i32 * 20, theme::MUTED, " ...");
+            if row >= skip && row < skip + lines {
+                UI.draw(surface, x, y + (row - skip) as i32 * 20, color, &rest[..cut]);
             }
             rest = rest[cut..].trim_start();
             row += 1;
@@ -195,8 +195,17 @@ impl Panel {
         };
         // Над ответом — вопрос, на который он дан.
         let question = core::str::from_utf8(&self.talk.last[..self.talk.last_length]).unwrap_or("");
-        let top = if question.is_empty() { 230 } else { 230 + 20 * wrapped(surface, 24, 230, WIDTH - 48, 1, theme::MUTED, question) as i32 + 4 };
-        wrapped(surface, 24, top, WIDTH - 48, ANSWER_LINES, color, text);
+        let top = if question.is_empty() { 230 } else { 230 + 20 * wrapped(surface, 24, 230, WIDTH - 48, 1, 0, theme::MUTED, question).min(1) as i32 + 4 };
+        let total = wrapped(surface, 24, top, WIDTH - 48 - 10, ANSWER_LINES, self.talk.scroll, color, text);
+        self.talk.total.set(total);
+        if total > ANSWER_LINES {
+            // Полоса справа показывает, какая часть ответа на экране.
+            let track = ANSWER_LINES as i32 * 20;
+            let thumb = (track * ANSWER_LINES as i32 / total as i32).max(12);
+            let offset = (track - thumb) * self.talk.scroll as i32 / (total - ANSWER_LINES) as i32;
+            surface.round_fill(WIDTH - 28, top, 4, track, 2, corner::ALL, theme::CARD);
+            surface.round_fill(WIDTH - 28, top + offset, 4, thumb, 2, corner::ALL, theme::MUTED);
+        }
         UI_BOLD.draw(surface, 24, 404, theme::TEXT, "Recent activity");
         let first = self.entries.saturating_sub(JOURNAL_ROWS);
         for (row, (entry, name)) in self.journal[first..self.entries].iter().zip(&self.names[first..]).enumerate() {
@@ -239,7 +248,7 @@ pub fn main() -> u64 {
         say!("cannot open a window");
         return 1;
     };
-    let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, last: [0; QUESTION_BYTES], last_length: 0, mail: None, asked: None };
+    let talk = Talk { typed: [0; QUESTION_BYTES], length: 0, last: [0; QUESTION_BYTES], last_length: 0, mail: None, asked: None, scroll: 0, total: core::cell::Cell::new(0) };
     let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], names: [[0; 16]; ai::SHOWN], entries: 0, allowed: setting::AI_ALL, talk };
     let mut reported = false;
     let mut asked_service = 0;
@@ -334,6 +343,20 @@ pub fn main() -> u64 {
                         return 0;
                     }
                     '\n' => talk.send(),
+                    // Стрелки и листание двигают длинный ответ.
+                    key @ (screen::key::UP | screen::key::DOWN | screen::key::PAGE_UP | screen::key::PAGE_DOWN) => {
+                        let last = talk.total.get().saturating_sub(ANSWER_LINES);
+                        talk.scroll = match key {
+                            screen::key::UP => talk.scroll.saturating_sub(1),
+                            screen::key::DOWN => talk.scroll + 1,
+                            screen::key::PAGE_UP => talk.scroll.saturating_sub(ANSWER_LINES - 1),
+                            _ => talk.scroll + ANSWER_LINES - 1,
+                        }
+                        .min(last);
+                        if key == screen::key::PAGE_UP || key == screen::key::PAGE_DOWN {
+                            say!("answer: showing from line {} of {}", talk.scroll + 1, talk.total.get());
+                        }
+                    }
                     '\u{8}' => {
                         // Знак стираем целиком, сколько бы байтов он ни занимал.
                         talk.length = talk.length.saturating_sub(1);

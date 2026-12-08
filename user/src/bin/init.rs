@@ -9,7 +9,7 @@ pub fn main() -> u64 {
     // Канал службы Domovoy AI: по нему программы спрашивают, чем она занята.
     let Some(ai_requests) = endpoint_create() else { return 1 };
     // Право 0 у init — ИИ-шина; он целиком передаёт её советнику.
-    if spawn(program::ADVISOR, [0, NONE, NONE]).is_none() {
+    if spawn(program::ADVISOR, [derive(0, rights::SEND | rights::RECEIVE).unwrap_or(NONE), NONE, NONE]).is_none() {
         return 1;
     }
 
@@ -191,6 +191,8 @@ pub fn main() -> u64 {
                         derive(files_replies, rights::RECEIVE).unwrap_or(NONE),
                         // Право сообщать службе ИИ, что ей разрешено.
                         derive_badged(ai_requests, rights::SEND, ai::BADGE_SHELL).unwrap_or(NONE),
+                        // Право разрешать и запрещать подсказки ИИ ядру.
+                        derive(0, rights::MANAGE).unwrap_or(NONE),
                     ],
                 )
                 .is_some();
@@ -220,7 +222,8 @@ pub fn main() -> u64 {
     let ai_inbox = derive(ai_requests, rights::RECEIVE).unwrap_or(NONE);
     // Третье право службы — просьбы к программе, которая говорит с моделью.
     let ai_rights = [
-        0,
+        // Слушать шину и давать подсказки; управлять шиной служба не может.
+        derive(0, rights::SEND | rights::RECEIVE).unwrap_or(NONE),
         ai_inbox,
         derive(model_requests, rights::SEND).unwrap_or(NONE),
         journal_requests.unwrap_or(NONE),
