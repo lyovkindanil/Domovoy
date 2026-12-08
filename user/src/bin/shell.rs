@@ -223,7 +223,7 @@ impl Shell {
                 let line = &shared[..(word & 0xFFF) as usize];
                 say!("tls answer: {}", core::str::from_utf8(line).unwrap_or("not text"));
             }
-            Some((word, _)) => say!("tls failed at step {}", word & 0xF),
+            Some((word, _)) => say!("tls failed at step {} ({})", word & 0xF, name),
             None => {}
         }
     }

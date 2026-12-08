@@ -10,6 +10,8 @@ use domovoy_user::*;
 
 const PORTS: u64 = 0;
 const SCREEN: u64 = 1;
+/// Программа, которая говорит с моделью ИИ по сети.
+const MODEL: u64 = 2;
 // Номера портов отсчитываются от начала выданного диапазона (0x70).
 const SELECT: u64 = 0;
 const DATA: u64 = 1;
@@ -63,8 +65,13 @@ pub fn main() -> u64 {
     say!("clock read: {}-{:02}-{:02} {:02}:{:02}:{:02} UTC", now[0], now[1], now[2], now[3], now[4], now[5]);
     loop {
         let now = read_clock();
-        if (1..=12).contains(&now[1]) && !send(SCREEN, screen::TIME | seconds(now)) {
-            return 1;
+        if (1..=12).contains(&now[1]) {
+            if !send(SCREEN, screen::TIME | seconds(now)) {
+                return 1;
+            }
+            // Время нужно и программе, которая проверяет сертификаты узлов.
+            // Её может не быть, поэтому ответа не ждём.
+            post(MODEL, seconds(now));
         }
         timer(ticks, 6000);
         if receive(ticks).is_none() {

@@ -75,7 +75,8 @@ const WINDOW: u16 = 8192;
 const RETRY_TICKS: u64 = 50;
 const MAX_RETRIES: u32 = 6;
 const UDP_TIMEOUT: u64 = 200;
-const TCP_TIMEOUT: u64 = 1000;
+/// Сколько ждём данных от узла. Модель думает над ответом десятки секунд.
+const TCP_TIMEOUT: u64 = 9000;
 
 /// Пакет IPv4, который сейчас собирается для отправки.
 static mut PACKET: [u8; 1500] = [0; 1500];

@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use domovoy_user::*;
 use embedded_io::{ErrorKind, ErrorType, Read, Write};
-use embedded_tls::blocking::{Aes128GcmSha256, Certificate, CryptoProvider, NoClock, TlsConfig, TlsConnection, TlsContext, TlsVerifier};
+use embedded_tls::blocking::{Aes128GcmSha256, Certificate, CryptoProvider, TlsClock, TlsConfig, TlsConnection, TlsContext, TlsVerifier};
 use embedded_tls::pki::CertVerifier;
 use embedded_tls::{CryptoRngCore, TlsError};
 
@@ -98,11 +98,26 @@ impl rand_core::RngCore for Random {
 
 impl rand_core::CryptoRng for Random {}
 
+/// Время по часам компьютера: по нему проверяются сроки действия
+/// сертификатов. Здесь хранится разница между ним (в секундах с 1970 года)
+/// и временем работы системы; пока драйвер часов молчит, она равна нулю и
+/// сроки не проверяются.
+static WALL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+struct Wall;
+
+impl TlsClock for Wall {
+    fn now() -> Option<u64> {
+        let base = WALL.load(core::sync::atomic::Ordering::Relaxed);
+        (base != 0).then(|| base + time() / 100)
+    }
+}
+
 /// Чем шифруем и как проверяем узел: его сертификат должен быть подписан
 /// доверенным центром, а имя в сертификате — совпасть с тем, куда мы шли.
 struct Provider<'a> {
     random: Random,
-    verifier: CertVerifier<'a, Aes128GcmSha256, NoClock, CERTIFICATE>,
+    verifier: CertVerifier<'a, Aes128GcmSha256, Wall, CERTIFICATE>,
 }
 
 impl CryptoProvider for Provider<'_> {
@@ -440,9 +455,19 @@ pub fn main() -> u64 {
     let mut settings: Option<Settings> = None;
     loop {
         let Some(message) = receive_message(REQUESTS) else { return 1 };
-        let Some(reply) = message.right else { continue };
         let word = message.word;
         let kind = word >> 62;
+        let Some(reply) = message.right else {
+            if kind == model::MAIL && word != 0 {
+                // Драйвер часов сообщил время: секунды с 2000 года.
+                const YEAR_2000: u64 = 946_684_800;
+                let first = WALL.swap(YEAR_2000 + word - time() / 100, core::sync::atomic::Ordering::Relaxed) == 0;
+                if first {
+                    say!("clock received, certificate dates are checked");
+                }
+            }
+            continue;
+        };
         if kind == model::MAIL {
             mail(&mut network, &settings, &mut favourite, reply);
             drop_right(reply);

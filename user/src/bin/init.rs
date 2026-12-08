@@ -69,7 +69,10 @@ pub fn main() -> u64 {
     // Драйвер часов сообщает службе экрана текущее время.
     let clock = [device_ports(DEVICES, 0x70, 2), derive_badged(screen_inbox, rights::SEND, screen::BADGE_CLOCK)];
     let [Some(clock_ports), Some(clock_out)] = clock else { return 1 };
-    if spawn(program::CLOCK, [clock_ports, clock_out, NONE]).is_none() {
+    // Просьбы к программе, которая говорит с моделью ИИ. Время нужно и ей:
+    // по нему она проверяет сроки действия сертификатов.
+    let Some(model_requests) = endpoint_create() else { return 1 };
+    if spawn(program::CLOCK, [clock_ports, clock_out, derive(model_requests, rights::SEND).unwrap_or(NONE)]).is_none() {
         return 1;
     }
     let pci_ports = device_ports(DEVICES, 0xCF8, 8);
@@ -101,8 +104,8 @@ pub fn main() -> u64 {
     // Общая память оболочки и сетевой службы: в ней ходят данные UDP и TCP.
     let net_buffer = memory_create(1);
     let (Some(model_replies), model_buffer) = (endpoint_create(), memory_create(1)) else { return 1 };
-    // Просьбы к программе, которая говорит с моделью ИИ, и общая с ней память.
-    let (Some(model_requests), model_shared) = (endpoint_create(), memory_create(model::BUFFER_PAGES)) else { return 1 };
+    // Общая память оболочки и программы, которая говорит с моделью ИИ.
+    let model_shared = memory_create(model::BUFFER_PAGES);
     while let Some(device) = receive(found) {
         if device == 0 {
             break;

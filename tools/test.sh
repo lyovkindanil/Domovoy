@@ -27,6 +27,15 @@ mkdir -p "$TLS_DIR"
     openssl req -new -newkey rsa:2048 -nodes -keyout api.key -subj "/CN=api.domovoy.test" -out api.csr
     printf "subjectAltName=DNS:api.domovoy.test\n" > api.ext
     openssl x509 -req -in api.csr -CA rsa-ca.pem -CAkey rsa-ca.key -CAcreateserial -sha256 -days 2 -extfile api.ext -out api.pem
+    # Сертификат с истёкшим сроком: имя и подпись верные, но он давно не действует.
+    openssl ecparam -name prime256v1 -genkey -noout -out old.key
+    openssl req -new -key old.key -subj "/CN=old.domovoy.test" -out old.csr
+    printf "subjectAltName=DNS:old.domovoy.test\n" > old.ext
+    printf "[ca]\ndefault_ca=d\n[d]\ndatabase=index.txt\nnew_certs_dir=.\nserial=serial\npolicy=p\n[p]\ncommonName=supplied\n" > old.cnf
+    : > index.txt
+    echo 01 > serial
+    openssl ca -batch -config old.cnf -in old.csr -out old.pem -startdate 20200101000000Z -enddate 20200201000000Z \
+        -cert ca.pem -keyfile ca.key -extfile old.ext -notext -md sha256
     cat rsa-ca.der ca.der > trusted.der
 ) >/dev/null 2>&1
 DOMOVOY_FILES="ca.der=$TLS_DIR/trusted.der"
@@ -65,6 +74,24 @@ def protected():
         except (ssl.SSLError, OSError):
             pass  # клиент отказался от соединения — так и должно быть при чужом имени
 threading.Thread(target=protected, daemon=True).start()
+# Узел на четвёртом порту предъявляет сертификат с истёкшим сроком.
+expired = socket.socket()
+expired.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+expired.bind(("127.0.0.1", port + 3))
+expired.listen()
+expired_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+expired_context.minimum_version = ssl.TLSVersion.TLSv1_3
+expired_context.load_cert_chain(sys.argv[2] + "/old.pem", sys.argv[2] + "/old.key")
+def outdated():
+    while True:
+        link, _ = expired.accept()
+        try:
+            with expired_context.wrap_socket(link, server_side=True) as channel:
+                channel.recv(2048)
+                channel.sendall(b"HTTP/1.0 200 OK\r\n\r\nthis must not be read\n")
+        except (ssl.SSLError, OSError):
+            pass
+threading.Thread(target=outdated, daemon=True).start()
 # Узел на третьем порту изображает модель Claude: сертификат с подписью RSA,
 # запрос POST с ключом доступа и вопросом, длинный ответ по кускам.
 import json
@@ -201,7 +228,10 @@ if wait_for "domovoy: boot ok" 240; then
     type_line "tls 10.0.2.2 $((NET_PORT + 1)) domovoy.test"
     wait_for "\[shell\] tls answer" 60 || true
     type_line "tls 10.0.2.2 $((NET_PORT + 1)) other.test"
-    wait_for "\[shell\] tls failed" 60 || true
+    wait_for "\[shell\] tls failed at step 2 (other" 60 || true
+    # Сертификат с истёкшим сроком тоже не годится.
+    type_line "tls 10.0.2.2 $((NET_PORT + 3)) old.domovoy.test"
+    wait_for "\[shell\] tls failed at step 2 (old" 60 || true
     # Вопрос модели: узел с сертификатом RSA изображает Claude. Сначала
     # ключа доступа нет, потом он неверный, потом верный.
     type_line "askat 10.0.2.2 $((NET_PORT + 2)) api.domovoy.test hello model"
@@ -405,7 +435,9 @@ expected=(
     "\[shell\] udp answer, 10 bytes: echo hello"
     "\[connector\] ready, secure connections use TLS 1.3"
     "\[shell\] tls answer: HTTP/1.0 200 OK"
-    "\[shell\] tls failed at step 2"
+    "\[shell\] tls failed at step 2 (other.test)"
+    "\[shell\] tls failed at step 2 (old.domovoy.test)"
+    "\[connector\] clock received, certificate dates are checked"
     "\[shell\] no access key on disk"
     "\[shell\] claude refused: 401: authentication_error: invalid x-api-key"
     "\[shell\] claude answered, 1[0-9]* bytes"
