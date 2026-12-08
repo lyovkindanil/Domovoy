@@ -290,21 +290,218 @@ pub fn two_rights(first: u64, second: u64) -> u64 {
 /// ИИ по защищённому соединению. Данные лежат в общей с ним памяти; просьба
 /// отправляется без ожидания, с правом писать в канал для ответа.
 pub mod model {
+    /// Просьба к программе, которая говорит с моделью по сети. Вид просьбы в
+    /// битах 62–63, длина доверенных сертификатов в битах 48–61, порт в
+    /// битах 32–47, адрес узла в младших 32 битах. Остальное лежит в общей
+    /// памяти: имя узла, ключ доступа и вопрос кончаются нулём, доверенные
+    /// сертификаты идут подряд один за другим.
+    pub const BUFFER_PAGES: u64 = 4;
+    pub const BUFFER_BYTES: usize = BUFFER_PAGES as usize * 4096;
+    pub const NAME_AT: usize = 0;
+    pub const NAME_BYTES: usize = 64;
+    pub const KEY_AT: usize = 64;
+    pub const KEY_BYTES: usize = 192;
+    pub const QUESTION_AT: usize = 256;
+    pub const QUESTION_BYTES: usize = 1792;
+    pub const ROOTS_AT: usize = 2048;
+    pub const ROOTS_BYTES: usize = BUFFER_BYTES - ROOTS_AT;
     /// Проверить защищённое соединение с узлом: открыть его, запросить
-    /// страницу и вернуть первую строку ответа. Вид просьбы в битах 60–63,
-    /// длина доверенного сертификата (он в начале общей памяти) в битах
-    /// 48–59, порт в битах 32–47, адрес в младших 32 битах. Имя узла лежит
-    /// в общей памяти с места `NAME_AT` и кончается нулём.
+    /// страницу и вернуть первую строку ответа.
     pub const CHECK: u64 = 1;
-    pub const BUFFER_BYTES: usize = 4096;
-    pub const NAME_AT: usize = 2048;
-    /// Ответ: получилось, длина строки (она в начале общей памяти) в
-    /// младших битах; или не получилось, шаг в младших битах.
+    /// Задать модели вопрос и вернуть её ответ.
+    pub const ASK: u64 = 2;
+    /// Узел модели Claude и её название в запросах.
+    pub const HOST: &str = "api.anthropic.com";
+    pub const PORT: u16 = 443;
+    pub const NAME: &str = "claude-opus-5-5";
+    /// Ответ: получилось, длина текста (он в начале общей памяти) в
+    /// младших битах; или не получилось: шаг в младших 8 битах и длина
+    /// пояснения узла, если оно есть, в битах 8–23.
     pub const DONE: u64 = 1 << 50;
     pub const FAILED: u64 = 1 << 51;
     pub const STEP_CONNECT: u64 = 1;
     pub const STEP_HANDSHAKE: u64 = 2;
     pub const STEP_EXCHANGE: u64 = 3;
+    /// Узел ответил отказом: неверный ключ, превышен лимит и так далее.
+    pub const STEP_REFUSED: u64 = 4;
+
+    pub fn request(kind: u64, roots: usize, port: u16, address: u64) -> u64 {
+        kind << 62 | (roots as u64) << 48 | (port as u64) << 32 | address
+    }
+}
+
+/// Разбор и запись JSON в том объёме, который нужен для разговора с моделью:
+/// найти поле, пройти по списку, прочитать строку.
+pub mod json {
+    fn space(bytes: &[u8], mut at: usize) -> usize {
+        while bytes.get(at).is_some_and(|byte| byte.is_ascii_whitespace()) {
+            at += 1;
+        }
+        at
+    }
+
+    /// Где кончается строка, которая начинается с кавычки в `at`.
+    fn string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+        at += 1;
+        loop {
+            match *bytes.get(at)? {
+                b'"' => return Some(at + 1),
+                b'\\' => at += 2,
+                _ => at += 1,
+            }
+        }
+    }
+
+    /// Где кончается значение, которое начинается в `at`.
+    fn value_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+        match *bytes.get(at)? {
+            b'"' => string_end(bytes, at),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                loop {
+                    match *bytes.get(at)? {
+                        b'"' => {
+                            at = string_end(bytes, at)?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(at + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at += 1;
+                }
+            }
+            _ => {
+                while bytes.get(at).is_some_and(|&byte| !matches!(byte, b',' | b'}' | b']') && !byte.is_ascii_whitespace()) {
+                    at += 1;
+                }
+                Some(at)
+            }
+        }
+    }
+
+    /// Значение поля `key` в объекте.
+    pub fn field<'a>(object: &'a [u8], key: &str) -> Option<&'a [u8]> {
+        let mut at = space(object, 0);
+        if *object.get(at)? != b'{' {
+            return None;
+        }
+        at += 1;
+        loop {
+            at = space(object, at);
+            if *object.get(at)? != b'"' {
+                return None;
+            }
+            let name_end = string_end(object, at)?;
+            let name = &object[at + 1..name_end - 1];
+            at = space(object, name_end);
+            if *object.get(at)? != b':' {
+                return None;
+            }
+            at = space(object, at + 1);
+            let end = value_end(object, at)?;
+            if name == key.as_bytes() {
+                return Some(&object[at..end]);
+            }
+            at = space(object, end);
+            if *object.get(at)? != b',' {
+                return None;
+            }
+            at += 1;
+        }
+    }
+
+    /// Значения списка по порядку.
+    pub struct Items<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+
+    pub fn items(array: &[u8]) -> Items<'_> {
+        let at = space(array, 0);
+        Items { bytes: array, at: if array.get(at) == Some(&b'[') { at + 1 } else { array.len() } }
+    }
+
+    impl<'a> Iterator for Items<'a> {
+        type Item = &'a [u8];
+
+        fn next(&mut self) -> Option<&'a [u8]> {
+            let start = space(self.bytes, self.at);
+            if matches!(self.bytes.get(start), None | Some(b']')) {
+                return None;
+            }
+            let end = value_end(self.bytes, start)?;
+            let after = space(self.bytes, end);
+            self.at = if self.bytes.get(after) == Some(&b',') { after + 1 } else { after };
+            Some(&self.bytes[start..end])
+        }
+    }
+
+    fn hex4(bytes: &[u8], at: usize) -> Option<u32> {
+        core::str::from_utf8(bytes.get(at..at + 4)?).ok().and_then(|digits| u32::from_str_radix(digits, 16).ok())
+    }
+
+    /// Прочитать строку (значение в кавычках), отдавая её байты в `push`.
+    pub fn text(string: &[u8], mut push: impl FnMut(u8)) -> bool {
+        if string.len() < 2 || string[0] != b'"' {
+            return false;
+        }
+        let bytes = &string[1..string.len() - 1];
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] != b'\\' {
+                push(bytes[at]);
+                at += 1;
+                continue;
+            }
+            let Some(&escape) = bytes.get(at + 1) else { return false };
+            at += 2;
+            match escape {
+                b'n' => push(b'\n'),
+                b't' => push(b'\t'),
+                b'r' => push(b'\r'),
+                b'b' => push(8),
+                b'f' => push(12),
+                b'u' => {
+                    let Some(mut code) = hex4(bytes, at) else { return false };
+                    at += 4;
+                    // Знаки за пределами основной плоскости записаны парой.
+                    if (0xD800..0xDC00).contains(&code) && bytes.get(at..at + 2) == Some(b"\\u") {
+                        if let Some(low) = hex4(bytes, at + 2).filter(|low| (0xDC00..0xE000).contains(low)) {
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            at += 6;
+                        }
+                    }
+                    let mut encoded = [0u8; 4];
+                    for &byte in char::from_u32(code).unwrap_or('\u{FFFD}').encode_utf8(&mut encoded).as_bytes() {
+                        push(byte);
+                    }
+                }
+                other => push(other),
+            }
+        }
+        true
+    }
+
+    /// Записать текст как строку JSON, в кавычках.
+    pub fn quote(text: &str, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        out.write_char('"')?;
+        for symbol in text.chars() {
+            match symbol {
+                '"' => out.write_str("\\\"")?,
+                '\\' => out.write_str("\\\\")?,
+                '\n' => out.write_str("\\n")?,
+                symbol if (symbol as u32) < 0x20 => write!(out, "\\u{:04x}", symbol as u32)?,
+                symbol => out.write_char(symbol)?,
+            }
+        }
+        out.write_char('"')
+    }
 }
 
 /// Как программы спрашивают службу Domovoy AI, чем она занята. Вопрос
@@ -874,4 +1071,45 @@ pub unsafe extern "C" fn _start() -> ! {
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     log("panicked");
     exit(101)
+}
+
+/// Память по запросу. Нужна немногим программам, поэтому область под неё
+/// берётся у ядра только при первом обращении; остальные не тратят ничего.
+mod heap {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::UnsafeCell;
+    use linked_list_allocator::Heap;
+
+    /// Сколько памяти программа может занять по запросу: 2 МиБ.
+    const PAGES: u64 = 512;
+
+    struct Store(UnsafeCell<Option<Heap>>);
+
+    // У программы один поток исполнения, поэтому делить нечего.
+    unsafe impl Sync for Store {}
+
+    unsafe impl GlobalAlloc for Store {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let heap = &mut *self.0.get();
+            if heap.is_none() {
+                let Some(start) = crate::memory_create(PAGES).and_then(crate::memory_map) else {
+                    return core::ptr::null_mut();
+                };
+                *heap = Some(Heap::new(start, PAGES as usize * 4096));
+            }
+            match heap.as_mut().and_then(|heap| heap.allocate_first_fit(layout).ok()) {
+                Some(memory) => memory.as_ptr(),
+                None => core::ptr::null_mut(),
+            }
+        }
+
+        unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
+            if let (Some(heap), Some(memory)) = ((*self.0.get()).as_mut(), core::ptr::NonNull::new(memory)) {
+                heap.deallocate(memory, layout);
+            }
+        }
+    }
+
+    #[global_allocator]
+    static STORE: Store = Store(UnsafeCell::new(None));
 }

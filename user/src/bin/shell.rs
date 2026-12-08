@@ -32,6 +32,8 @@ const MODEL: u64 = 10;
 const MODEL_BUFFER: u64 = 11;
 /// Файл с доверенным сертификатом: им должны быть подписаны узлы.
 const AUTHORITY_FILE: &str = "ca.der";
+/// Ключ доступа к модели Claude. Лежит только на зашифрованном диске.
+const KEY_FILE: &str = "claude.key";
 /// Файл с настройками и программа, которой разрешено их менять.
 const SETTINGS_FILE: &str = "settings.dat";
 const SETTINGS_PROGRAM: &str = "settings";
@@ -208,34 +210,115 @@ impl Shell {
     /// предъявить сертификат на это имя, подписанный доверенным центром.
     fn secure(&mut self, arguments: &str) {
         let (target, name) = arguments.match_indices(' ').nth(1).map_or((arguments, ""), |(at, _)| (&arguments[..at], arguments[at + 1..].trim()));
-        let (Some((address, port)), Some(buffer)) = (Self::target(target), memory_map(MODEL_BUFFER)) else {
+        let Some((address, port)) = Self::target(target) else {
             say!("usage: tls A.B.C.D PORT NAME");
             return;
         };
-        let shared = unsafe { core::slice::from_raw_parts_mut(buffer, model::BUFFER_BYTES) };
-        let Some(length) = self.request(files::READ, 0, AUTHORITY_FILE).filter(|&length| (length as usize) < model::NAME_AT) else {
-            say!("no trusted certificate on disk ({})", AUTHORITY_FILE);
-            return;
-        };
-        shared[..length as usize].copy_from_slice(&self.shared[files::DATA..files::DATA + length as usize]);
-        let name = &name.as_bytes()[..name.len().min(63)];
-        shared[model::NAME_AT..model::NAME_AT + 64].fill(0);
-        shared[model::NAME_AT..model::NAME_AT + name.len()].copy_from_slice(name);
-        let Some(reply) = derive(self.ticks, rights::SEND) else { return };
-        post_right(MODEL, model::CHECK << 60 | length << 48 | (port as u64) << 32 | address, reply);
-        drop_right(reply);
-        // Ждём ответа, но не вечно.
-        timer(self.ticks, 2000);
-        let answer = receive(self.ticks).filter(|&word| word < note::BASE);
-        timer(self.ticks, 0);
-        match answer {
-            Some(word) if word & model::DONE != 0 => {
+        match self.model(model::CHECK, address, port, name, "", "", 2000) {
+            Some((word, shared)) if word & model::DONE != 0 => {
                 let line = &shared[..(word & 0xFFF) as usize];
                 say!("tls answer: {}", core::str::from_utf8(line).unwrap_or("not text"));
             }
-            Some(word) => say!("tls failed at step {}", word & 0xF),
-            None => say!("tls: no answer"),
+            Some((word, _)) => say!("tls failed at step {}", word & 0xF),
+            None => {}
         }
+    }
+
+    /// Задать вопрос модели Claude: `ask ВОПРОС`. Ключ доступа лежит на
+    /// зашифрованном диске в файле `claude.key`. Для проверок узел можно
+    /// назвать явно: `askat A.B.C.D PORT NAME ВОПРОС`.
+    fn question(&mut self, target: Option<(u64, u16, &str)>, question: &str) {
+        let Some(length) = self.request(files::READ, 0, KEY_FILE).filter(|&length| length > 0 && (length as usize) < model::KEY_BYTES) else {
+            say!("no access key on disk: save it with: write {} KEY", KEY_FILE);
+            return;
+        };
+        let mut key = [0u8; model::KEY_BYTES];
+        key[..length as usize].copy_from_slice(&self.shared[files::DATA..files::DATA + length as usize]);
+        let key = core::str::from_utf8(&key[..length as usize]).unwrap_or("").trim();
+        let (address, port, name) = match target {
+            Some(target) => target,
+            None => {
+                // Адрес узла модели узнаём по имени.
+                let id = time() as u16 ^ 0xA5A5;
+                let mut asked = [0u8; 255];
+                let found = net::dns::question(model::HOST, id, &mut asked).zip(self.network.as_mut()).and_then(|(length, network)| {
+                    network.datagram(net::dns::SERVER, net::dns::PORT, &asked[..length]).and_then(|reply| net::dns::answer(reply, id))
+                });
+                let Some(found) = found else {
+                    say!("cannot resolve {}", model::HOST);
+                    return;
+                };
+                (u32::from_be_bytes(found) as u64, model::PORT, model::HOST)
+            }
+        };
+        match self.model(model::ASK, address, port, name, key, question, 12000) {
+            Some((word, shared)) if word & model::DONE != 0 => {
+                // В журнал идёт начало и конец ответа; целиком он лежит в общей памяти.
+                let answer = core::str::from_utf8(&shared[..(word & 0xFFFF) as usize]).unwrap_or("not text");
+                say!("claude answered, {} bytes", answer.len());
+                let mut cut = answer.len().min(96);
+                while !answer.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                say!("claude: {}", &answer[..cut]);
+                if answer.len() > cut {
+                    let mut tail = answer.len() - 48.min(answer.len() - cut);
+                    while !answer.is_char_boundary(tail) {
+                        tail += 1;
+                    }
+                    say!("claude: ...{}", &answer[tail..]);
+                }
+            }
+            Some((word, shared)) if word & 0xFF == model::STEP_REFUSED => {
+                let told = &shared[..(word >> 8 & 0xFFFF) as usize];
+                let told = core::str::from_utf8(told).unwrap_or("not text");
+                let mut cut = told.len().min(100);
+                while !told.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                say!("claude refused: {}", &told[..cut]);
+            }
+            Some((word, _)) => say!("claude: failed at step {}", word & 0xF),
+            None => {}
+        }
+    }
+
+    /// Передать просьбу программе, которая говорит с моделью, и дождаться
+    /// ответа. Возвращает слово ответа и общую с ней память.
+    fn model(&mut self, kind: u64, address: u64, port: u16, name: &str, key: &str, question: &str, patience: u64) -> Option<(u64, &'static [u8])> {
+        let Some(buffer) = memory_map(MODEL_BUFFER) else {
+            say!("no connection to the model service");
+            return None;
+        };
+        let shared = unsafe { core::slice::from_raw_parts_mut(buffer, model::BUFFER_BYTES) };
+        let Some(length) = self.request(files::READ, 0, AUTHORITY_FILE).map(|length| length as usize).filter(|&length| length <= model::ROOTS_BYTES) else {
+            say!("no trusted certificates on disk ({})", AUTHORITY_FILE);
+            return None;
+        };
+        shared[..model::ROOTS_AT].fill(0);
+        shared[model::ROOTS_AT..model::ROOTS_AT + length].copy_from_slice(&self.shared[files::DATA..files::DATA + length]);
+        for (at, limit, text) in [
+            (model::NAME_AT, model::NAME_BYTES, name),
+            (model::KEY_AT, model::KEY_BYTES, key),
+            (model::QUESTION_AT, model::QUESTION_BYTES, question),
+        ] {
+            let mut cut = text.len().min(limit - 1);
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            shared[at..at + cut].copy_from_slice(&text.as_bytes()[..cut]);
+        }
+        let reply = derive(self.ticks, rights::SEND)?;
+        post_right(MODEL, model::request(kind, length, port, address), reply);
+        drop_right(reply);
+        // Ждём ответа, но не вечно.
+        timer(self.ticks, patience);
+        let answer = receive(self.ticks).filter(|&word| word < note::BASE);
+        timer(self.ticks, 0);
+        if answer.is_none() {
+            say!("no answer from the model service");
+        }
+        answer.map(|word| (word, &*shared))
     }
 
     /// Адрес и порт из строки вида `10.0.2.2 80`.
@@ -301,11 +384,13 @@ impl Shell {
         let rest = rest.trim();
         match command {
             "" => {}
-            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME, tls A.B.C.D PORT NAME"),
+            "help" => say!("commands: help, ls, cat NAME, write NAME TEXT, run NAME, open NAME, repeat COUNT NAME, mem, stall, ping A.B.C.D, udp A.B.C.D PORT TEXT, fetch A.B.C.D PORT, resolve NAME, tls A.B.C.D PORT NAME, ask QUESTION"),
             "ls" => self.list(),
             "cat" => self.show(rest),
             "write" => match rest.split_once(' ') {
                 Some((name, text)) => self.save(name, text.trim()),
+                // Без текста файл становится пустым: так стирают, например, ключ.
+                None if !rest.is_empty() => self.save(rest, ""),
                 None => say!("usage: write NAME TEXT"),
             },
             "run" => self.run(rest, NONE),
@@ -315,6 +400,16 @@ impl Shell {
             "resolve" => self.resolve(rest),
             "fetch" => self.fetch(rest),
             "tls" => self.secure(rest),
+            "ask" => self.question(None, rest),
+            "askat" => {
+                let mut parts = rest.splitn(4, ' ');
+                let address = parts.next().and_then(Self::address);
+                let port = parts.next().and_then(|port| port.parse::<u16>().ok());
+                match (address, port, parts.next(), parts.next()) {
+                    (Some(address), Some(port), Some(name), Some(question)) => self.question(Some((address, port, name)), question),
+                    _ => say!("usage: askat A.B.C.D PORT NAME QUESTION"),
+                }
+            }
             "repeat" => self.repeat(rest),
             "mem" => say!("memory in use: {} KiB", memory_in_use()),
             // Проверка сторожа: служба ИИ «зависает», ядро её перезапускает.
@@ -353,7 +448,11 @@ pub fn main() -> u64 {
         match key as u8 {
             b'\n' => {
                 let text = core::str::from_utf8(&line[..length]).unwrap_or("").trim();
-                say!("= {}", text);
+                // Ключ доступа в журнал не попадает.
+                match text.strip_prefix("write claude.key ") {
+                    Some(_) => say!("= write claude.key ***"),
+                    None => say!("= {}", text),
+                }
                 shell.execute(text);
                 length = 0;
             }

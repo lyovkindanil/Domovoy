@@ -102,7 +102,7 @@ pub fn main() -> u64 {
     let net_buffer = memory_create(1);
     let (Some(model_replies), model_buffer) = (endpoint_create(), memory_create(1)) else { return 1 };
     // Просьбы к программе, которая говорит с моделью ИИ, и общая с ней память.
-    let (Some(model_requests), model_shared) = (endpoint_create(), memory_create(1)) else { return 1 };
+    let (Some(model_requests), model_shared) = (endpoint_create(), memory_create(model::BUFFER_PAGES)) else { return 1 };
     while let Some(device) = receive(found) {
         if device == 0 {
             break;

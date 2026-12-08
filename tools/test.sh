@@ -4,8 +4,10 @@
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 # Сертификаты для проверки защищённых соединений создаются заново при каждом
-# запуске: свой удостоверяющий центр и подписанный им сертификат узла
-# domovoy.test. Сертификат центра попадает на диск системы как доверенный.
+# запуске: два своих удостоверяющих центра и подписанные ими сертификаты
+# узлов. Первый центр и узел domovoy.test подписывают на эллиптических
+# кривых, второй центр и узел api.domovoy.test — ключами RSA, как многие
+# настоящие узлы. Сертификаты обоих центров попадают на диск как доверенные.
 TLS_DIR="$BUILD/tls"
 rm -rf "$TLS_DIR"
 mkdir -p "$TLS_DIR"
@@ -19,8 +21,15 @@ mkdir -p "$TLS_DIR"
     openssl req -new -key node.key -subj "/CN=domovoy.test" -out node.csr
     printf "subjectAltName=DNS:domovoy.test\n" > node.ext
     openssl x509 -req -in node.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha256 -days 2 -extfile node.ext -out node.pem
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout rsa-ca.key -sha256 -days 2 -subj "/CN=Domovoy test RSA authority" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out rsa-ca.pem
+    openssl x509 -in rsa-ca.pem -outform DER -out rsa-ca.der
+    openssl req -new -newkey rsa:2048 -nodes -keyout api.key -subj "/CN=api.domovoy.test" -out api.csr
+    printf "subjectAltName=DNS:api.domovoy.test\n" > api.ext
+    openssl x509 -req -in api.csr -CA rsa-ca.pem -CAkey rsa-ca.key -CAcreateserial -sha256 -days 2 -extfile api.ext -out api.pem
+    cat rsa-ca.der ca.der > trusted.der
 ) >/dev/null 2>&1
-DOMOVOY_FILES="ca.der=$TLS_DIR/ca.der"
+DOMOVOY_FILES="ca.der=$TLS_DIR/trusted.der"
 
 build_kernel --features qemu-exit
 LOG="$BUILD/serial.log"
@@ -56,6 +65,52 @@ def protected():
         except (ssl.SSLError, OSError):
             pass  # клиент отказался от соединения — так и должно быть при чужом имени
 threading.Thread(target=protected, daemon=True).start()
+# Узел на третьем порту изображает модель Claude: сертификат с подписью RSA,
+# запрос POST с ключом доступа и вопросом, длинный ответ по кускам.
+import json
+model = socket.socket()
+model.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+model.bind(("127.0.0.1", port + 2))
+model.listen()
+model_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+model_context.minimum_version = ssl.TLSVersion.TLSv1_3
+model_context.load_cert_chain(sys.argv[2] + "/api.pem", sys.argv[2] + "/api.key")
+def answer(channel):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        data += channel.recv(4096)
+    head, body = data.split(b"\r\n\r\n", 1)
+    lines = head.decode().split("\r\n")
+    headers = {key.lower(): value.strip() for key, value in (line.split(":", 1) for line in lines[1:])}
+    while len(body) < int(headers["content-length"]):
+        body += channel.recv(4096)
+    asked = json.loads(body)
+    if lines[0] != "POST /v1/messages HTTP/1.1" or headers.get("anthropic-version") is None:
+        status, reply = "400 Bad Request", {"type": "error", "error": {"type": "invalid_request_error", "message": "bad request"}}
+    elif headers.get("x-api-key") != "testkey123":
+        status, reply = "401 Unauthorized", {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}
+    else:
+        question = asked["messages"][0]["content"]
+        text = "Domovoy heard: " + question + '. Quote: "ok".\n' + "Привет, домовой 🏠. " * 400 + "The END"
+        status, reply = "200 OK", {"id": "msg_test", "type": "message", "role": "assistant", "model": asked["model"],
+            "content": [{"type": "thinking", "thinking": "", "signature": "x"}, {"type": "text", "text": text}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 20}}
+    # ensure_ascii по умолчанию: русские буквы и значки уйдут в виде \uXXXX и пар.
+    payload = json.dumps(reply).encode()
+    channel.sendall(("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n").encode())
+    for start in range(0, len(payload), 1000):
+        piece = payload[start:start + 1000]
+        channel.sendall(b"%x\r\n" % len(piece) + piece + b"\r\n")
+    channel.sendall(b"0\r\n\r\n")
+def modelled():
+    while True:
+        link, _ = model.accept()
+        try:
+            with model_context.wrap_socket(link, server_side=True) as channel:
+                answer(channel)
+        except (ssl.SSLError, OSError, ValueError, KeyError):
+            pass
+threading.Thread(target=modelled, daemon=True).start()
 open(sys.argv[1], "w").write(str(port))
 def datagrams():
     while True:
@@ -141,6 +196,27 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[hello\] my rights" 40 || true
     type_line "ping 10.0.2.2"
     wait_for "\[shell\] 10.0.2.2 answered" 40 || true
+    # Защищённое соединение (TLS 1.3): узел предъявляет сертификат,
+    # подписанный доверенным центром. С чужим именем соединения быть не должно.
+    type_line "tls 10.0.2.2 $((NET_PORT + 1)) domovoy.test"
+    wait_for "\[shell\] tls answer" 60 || true
+    type_line "tls 10.0.2.2 $((NET_PORT + 1)) other.test"
+    wait_for "\[shell\] tls failed" 60 || true
+    # Вопрос модели: узел с сертификатом RSA изображает Claude. Сначала
+    # ключа доступа нет, потом он неверный, потом верный.
+    type_line "askat 10.0.2.2 $((NET_PORT + 2)) api.domovoy.test hello model"
+    wait_for "\[shell\] no access key on disk" 30 || true
+    type_line "write claude.key wrongkey"
+    wait_for "\[shell\] saved claude.key" 30 || true
+    type_line "askat 10.0.2.2 $((NET_PORT + 2)) api.domovoy.test hello model"
+    wait_for "\[shell\] claude refused" 90 || true
+    type_line "write claude.key testkey123"
+    wait_for "\[shell\] saved claude.key (10 bytes)" 30 || true
+    type_line "askat 10.0.2.2 $((NET_PORT + 2)) api.domovoy.test hello model"
+    wait_for "\[shell\] claude: \.\.\." 90 || true
+    # Ключ стираем, чтобы следующая проверка началась с чистого диска.
+    type_line "write claude.key"
+    wait_for "\[shell\] saved claude.key (0 bytes)" 30 || true
     # Больше запусков, чем мест в списке задач: система должна возвращать
     # себе место и память завершённых программ.
     type_line "mem"
@@ -200,12 +276,6 @@ if wait_for "domovoy: boot ok" 240; then
     wait_for "\[shell\] domovoy.test is" 20 || true
     type_line "fetch 10.0.2.2 $NET_PORT"
     wait_for "\[shell\] tcp answer" 30 || true
-    # Защищённое соединение (TLS 1.3): узел предъявляет сертификат,
-    # подписанный доверенным центром. С чужим именем соединения быть не должно.
-    type_line "tls 10.0.2.2 $((NET_PORT + 1)) domovoy.test"
-    wait_for "\[shell\] tls answer" 60 || true
-    type_line "tls 10.0.2.2 $((NET_PORT + 1)) other.test"
-    wait_for "\[shell\] tls failed" 60 || true
     # Настройки: программа из готовых элементов интерфейса. Часовой пояс
     # меняется клавишей и кнопкой, вид часов — переключателем; клавиша q
     # закрывает окно.
@@ -318,6 +388,11 @@ expected=(
     "\[connector\] ready, secure connections use TLS 1.3"
     "\[shell\] tls answer: HTTP/1.0 200 OK"
     "\[shell\] tls failed at step 2"
+    "\[shell\] no access key on disk"
+    "\[shell\] claude refused: 401: authentication_error: invalid x-api-key"
+    "\[shell\] claude answered, 1[0-9]* bytes"
+    "\[shell\] claude: Domovoy heard: hello model. Quote: \"ok\"."
+    "\[shell\] claude: \.\.\..*The END"
     "\[shell\] domovoy.test is 93.184.216.34"
     "\[shell\] tcp answer, 3530 bytes: HTTP/1.0 200 OK"
     "\[ai\] ready, model: built-in rules"
