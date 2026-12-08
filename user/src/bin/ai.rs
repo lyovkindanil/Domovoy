@@ -36,19 +36,43 @@ impl Model for Rules {
     }
 }
 
+/// Журнал действий службы: что она заметила и что сделала. Хранятся
+/// последние записи, в том виде, в каком они уходят программам.
+struct Journal {
+    entries: [u64; 32],
+    written: usize,
+}
+
+impl Journal {
+    fn note(&mut self, kind: u64, task: u64, hinted: bool) {
+        let seconds = time() / 100 & 0x7_FFFF;
+        self.entries[self.written % self.entries.len()] = seconds << 21 | (hinted as u64) << 20 | kind << 16 | task & 0xFFFF;
+        self.written += 1;
+    }
+
+    /// Последние записи, от старых к новым.
+    fn recent(&self, count: usize) -> impl Iterator<Item = u64> + '_ {
+        let count = count.min(self.written).min(self.entries.len());
+        (self.written - count..self.written).map(|index| self.entries[index % self.entries.len()])
+    }
+}
+
 fn serve(mut model: impl Model) -> u64 {
     let (mut events, mut hints, mut alerts) = (0u64, 0u64, 0u64);
+    let mut journal = Journal { entries: [0; 32], written: 0 };
     loop {
         let Some(message) = receive_message(REQUESTS) else { return 1 };
         if message.word >= note::BASE {
             // В шине появились события: разбираем все, что накопились.
             while let Some((kind, task)) = poll_event(BUS) {
                 events += 1;
-                if kind == event::ACCESS_DENIED || kind == event::TASK_KILLED {
-                    alerts += 1;
-                }
-                if let Some((target, ticks)) = model.advise(kind, task) {
-                    hints += hint_boost(BUS, target, ticks) as u64;
+                let alert = kind == event::ACCESS_DENIED || kind == event::TASK_KILLED;
+                alerts += alert as u64;
+                let hinted = model.advise(kind, task).is_some_and(|(target, ticks)| hint_boost(BUS, target, ticks));
+                hints += hinted as u64;
+                // В журнал идёт всё, что служба сделала или сочла тревожным.
+                if alert || hinted {
+                    journal.note(kind, task, hinted);
                 }
             }
             continue;
@@ -67,6 +91,9 @@ fn serve(mut model: impl Model) -> u64 {
         if message.word == ai::QUERY {
             for (kind, count) in [(ai::EVENTS, events), (ai::HINTS, hints), (ai::ALERTS, alerts)] {
                 post(reply, ai::REPLY | kind << 48 | count & ai::COUNT);
+            }
+            for entry in journal.recent(ai::SHOWN) {
+                post(reply, ai::REPLY | ai::ENTRY << 48 | entry);
             }
         }
         drop_right(reply);

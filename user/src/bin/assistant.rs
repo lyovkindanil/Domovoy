@@ -19,7 +19,7 @@ const WINDOWS: u64 = 0;
 const AI: u64 = 1;
 
 const WIDTH: i32 = 400;
-const HEIGHT: i32 = 292;
+const HEIGHT: i32 = 456;
 const GOOD: u32 = 0x6CCB8B;
 /// Сколько тиков таймера ждём ответа, прежде чем считать, что служба молчит.
 const PATIENCE: u64 = 300;
@@ -29,6 +29,9 @@ struct Panel {
     counts: [u64; 3],
     /// Когда служба отвечала в последний раз.
     answered: Option<u64>,
+    /// Последние записи журнала службы и сколько их в последнем ответе.
+    journal: [u64; ai::SHOWN],
+    entries: usize,
 }
 
 impl Panel {
@@ -54,7 +57,23 @@ impl Panel {
             let text = if self.answered.is_some() { number.as_str() } else { "-" };
             UI_BOLD.draw(surface, card.x + card.width - 16 - UI_BOLD.width(text), card.y + 16, theme::TEXT, text);
         }
-        UI.draw(surface, 24, 262, theme::MUTED, "The system keeps working if the AI stops.");
+        UI_BOLD.draw(surface, 24, 264, theme::TEXT, "Recent activity");
+        for (row, entry) in self.journal[..self.entries].iter().enumerate() {
+            let (task, kind, hinted, seconds) = (entry & 0xFFFF, entry >> 16 & 0xF, entry >> 20 & 1 != 0, entry >> 21 & 0x7_FFFF);
+            let what = match (kind, hinted) {
+                (_, true) => "started, got a priority hint",
+                (domovoy_user::event::ACCESS_DENIED, _) => "was denied a request",
+                (domovoy_user::event::TASK_KILLED, _) => "was stopped by the system",
+                _ => "did something notable",
+            };
+            let mut line = Line::new();
+            let _ = core::fmt::write(&mut line, format_args!("{:02}:{:02}  program {} {}", seconds / 60, seconds % 60, task, what));
+            UI.draw(surface, 24, 288 + row as i32 * 22, if hinted { theme::MUTED } else { theme::ACCENT }, line.as_str());
+        }
+        if self.entries == 0 {
+            UI.draw(surface, 24, 288, theme::MUTED, "Nothing yet.");
+        }
+        UI.draw(surface, 24, 426, theme::MUTED, "The system keeps working if the AI stops.");
     }
 }
 
@@ -64,7 +83,7 @@ pub fn main() -> u64 {
         say!("cannot open a window");
         return 1;
     };
-    let mut panel = Panel { counts: [0; 3], answered: None };
+    let mut panel = Panel { counts: [0; 3], answered: None, journal: [0; ai::SHOWN], entries: 0 };
     let mut reported = false;
     loop {
         // Вопрос службе уходит без ожидания: зависшая служба панель не держит.
@@ -84,6 +103,14 @@ pub fn main() -> u64 {
             }
             if word & ai::REPLY != 0 {
                 let kind = (word >> 48 & 3) as usize;
+                if kind == ai::ENTRY as usize && panel.entries < ai::SHOWN {
+                    panel.journal[panel.entries] = word & ai::COUNT;
+                    panel.entries += 1;
+                }
+                if kind == ai::EVENTS as usize {
+                    // Начало нового ответа: журнал придёт следом за числами.
+                    panel.entries = 0;
+                }
                 if (1..=3).contains(&kind) {
                     panel.counts[kind - 1] = word & ai::COUNT;
                     panel.answered = Some(time());
